@@ -1,0 +1,14 @@
+{
+  "name": "PWRLOG // GRID-TAP",
+  "short_name": "GRID-TAP",
+  "description": "Live mains frequency from the power logger",
+  "start_url": "/live",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#04050a",
+  "theme_color": "#04050a",
+  "icons": [
+    { "src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

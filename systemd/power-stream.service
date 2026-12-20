@@ -1,0 +1,19 @@
+[Unit]
+Description=Power logger live WebSocket feed (port 8765)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=steve
+Group=steve
+WorkingDirectory=/home/steve/Documents/power_logger
+ExecStart=/usr/bin/python3 /home/steve/Documents/power_logger/streamer.py
+Environment=WS_PORT=8765
+Restart=always
+RestartSec=2
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

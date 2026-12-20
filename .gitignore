@@ -1,0 +1,11 @@
+# Build output (rebuilt by deploy.py)
+build/
+/logger
+
+# Data and runtime output
+recordings/
+logs/
+
+# Python
+__pycache__/
+*.pyc
