@@ -35,6 +35,21 @@ constexpr const char* kGpioChipPath = "/dev/gpiochip0";
 constexpr unsigned int kDefaultGpioLineOffset = 17;  // BCM GPIO17, header pin 11
 constexpr uint64_t kNanosecondsPerSecond = 1'000'000'000;
 
+// Two clocks, for two different jobs:
+//
+// kTimestampClock stamps samples (and the header's start_monotonic_ns). It must
+// be CLOCK_MONOTONIC_RAW: it runs straight off the crystal and is never slewed.
+// CLOCK_MONOTONIC is slewed by NTP (up to 500 ppm) while correcting drift, and
+// since grid frequency is computed from the spacing of these timestamps, a
+// 500 ppm slew shows up as a ~30 mHz step in the measured frequency.
+//
+// kSchedulingClock times the sleeps and rotations. clock_nanosleep() does not
+// accept CLOCK_MONOTONIC_RAW, so scheduling stays on CLOCK_MONOTONIC. Slew there
+// only nudges *when* a sample is taken; the timestamp records when it really was.
+// Never compare a value from one clock with a value from the other.
+constexpr clockid_t kTimestampClock = CLOCK_MONOTONIC_RAW;
+constexpr clockid_t kSchedulingClock = CLOCK_MONOTONIC;
+
 // Command-line defaults and limits.
 constexpr long int kDefaultIntervalMicroseconds = 1000;
 constexpr long int kMinIntervalMicroseconds = 50;
@@ -70,7 +85,7 @@ uint64_t read_clock_ns(clockid_t clock_id) {
 // the loop's comparison is unaffected by wall-clock adjustments after this call.
 uint64_t next_rotation_monotonic_ns(uint64_t rotate_seconds) {
     const uint64_t realtime_now_ns = read_clock_ns(CLOCK_REALTIME);
-    const uint64_t monotonic_now_ns = read_clock_ns(CLOCK_MONOTONIC);
+    const uint64_t monotonic_now_ns = read_clock_ns(kSchedulingClock);
     const uint64_t rotate_period_ns = rotate_seconds * kNanosecondsPerSecond;
     // Next multiple of the period strictly after "now" on the wall clock.
     const uint64_t next_boundary_realtime_ns = (realtime_now_ns / rotate_period_ns + 1) * rotate_period_ns;
@@ -141,9 +156,10 @@ std::FILE* open_recording_file(const std::string& file_path, uint64_t interval_n
     out_header.header_size = sizeof(FileHeader);
     out_header.record_size = sizeof(Sample);
     out_header.interval_ns = interval_ns;
-    // Both clocks are recorded so readers can map monotonic sample times to wall-clock time.
+    // Both clocks are recorded so readers can map sample times to wall-clock time.
+    // start_monotonic_ns is on kTimestampClock, the same clock as the samples.
     out_header.start_realtime_ns = read_clock_ns(CLOCK_REALTIME);
-    out_header.start_monotonic_ns = read_clock_ns(CLOCK_MONOTONIC);
+    out_header.start_monotonic_ns = read_clock_ns(kTimestampClock);
 
     // Flush immediately so the header is on disk even if we die before the first flush.
     if (std::fwrite(&out_header, sizeof(out_header), 1, file) != 1 || std::fflush(file) != 0) {
@@ -210,10 +226,11 @@ int main(int argc, char** argv) {
     // -----------------------------------------------------------------------
     // Sampling loop
     // -----------------------------------------------------------------------
-    // All times below are on CLOCK_MONOTONIC, in nanoseconds.
-    // The first sample is due at the moment the first file's header was written.
-    uint64_t next_sample_due_ns = current_header.start_monotonic_ns;
-    uint64_t last_flush_ns = next_sample_due_ns;
+    // All times are in nanoseconds. next_sample_due_ns and next_rotation_due_ns
+    // are on kSchedulingClock; sample.monotonic_ns and last_flush_ns are on
+    // kTimestampClock. The first sample is due now, right after the header.
+    uint64_t next_sample_due_ns = read_clock_ns(kSchedulingClock);
+    uint64_t last_flush_ns = current_header.start_monotonic_ns;
     // With rotation off, the deadline is "never".
     uint64_t next_rotation_due_ns = rotation_enabled ? next_rotation_monotonic_ns(rotate_seconds) : UINT64_MAX;
 
@@ -222,7 +239,7 @@ int main(int argc, char** argv) {
         // error does not accumulate from one sample to the next.
         const timespec wake_time{static_cast<time_t>(next_sample_due_ns / kNanosecondsPerSecond),
                                  static_cast<long int>(next_sample_due_ns % kNanosecondsPerSecond)};
-        const int sleep_result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake_time, nullptr);
+        const int sleep_result = clock_nanosleep(kSchedulingClock, TIMER_ABSTIME, &wake_time, nullptr);
         // Interrupted by a signal: go back and recheck keep_running.
         if (sleep_result == EINTR) continue;
 
@@ -238,7 +255,7 @@ int main(int argc, char** argv) {
         // Stamp the sample with the time it was actually taken, not the time it
         // was scheduled for, so scheduling jitter is visible in the data.
         Sample sample{};
-        sample.monotonic_ns = read_clock_ns(CLOCK_MONOTONIC);
+        sample.monotonic_ns = read_clock_ns(kTimestampClock);
         sample.level = line_values.bits & 1;
         no_errors = std::fwrite(&sample, sizeof(sample), 1, current_file) == 1;
 
@@ -249,7 +266,7 @@ int main(int argc, char** argv) {
         }
 
         // Rotate right after a sample, so the next slot lands in the new file.
-        if (no_errors && sample.monotonic_ns >= next_rotation_due_ns) {
+        if (no_errors && read_clock_ns(kSchedulingClock) >= next_rotation_due_ns) {
             FileHeader new_header{};
             std::FILE* new_file = open_recording_file(make_timestamped_file_path(output_directory),
                                                       sample_interval_ns, new_header);
@@ -268,7 +285,7 @@ int main(int argc, char** argv) {
         // Schedule the next sample. If we fell behind, skip the missed slots
         // instead of reading in a burst.
         next_sample_due_ns += sample_interval_ns;
-        const uint64_t time_after_sample_ns = read_clock_ns(CLOCK_MONOTONIC);
+        const uint64_t time_after_sample_ns = read_clock_ns(kSchedulingClock);
         if (next_sample_due_ns <= time_after_sample_ns) {
             const uint64_t missed_slots = (time_after_sample_ns - next_sample_due_ns) / sample_interval_ns + 1;
             next_sample_due_ns += missed_slots * sample_interval_ns;
