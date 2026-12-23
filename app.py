@@ -85,6 +85,12 @@ def _describe(path: Path) -> dict:
             "duration_s": (records * interval_ns) / 1e9,
         }
     )
+    # interval 0: records are edges, so take the duration from the last timestamp.
+    if interval_ns == 0 and records:
+        with path.open("rb") as f:
+            f.seek(HEADER_SIZE + (records - 1) * SAMPLE_SIZE)
+            (last_ns,) = struct.unpack_from("<Q", f.read(SAMPLE_SIZE))
+        info["duration_s"] = max(0, last_ns - start_mono) / 1e9
     return info
 
 

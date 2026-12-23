@@ -160,6 +160,25 @@ def _serve(conn):
 
 # ---------- Tailing the recording ----------
 
+LIVE_STEP_MS = 1.0  # the live page expects evenly spaced samples
+
+
+def _expand(records, state):
+    """Turn edge records [(t_ms, level), ...] into 1 ms samples for the live page.
+
+    `state` holds the next grid time and the level there, and is updated.
+    """
+    t_ms, levels = [], []
+    for record_ms, level in records:
+        if state["next_ms"] is None:
+            state["next_ms"], state["level"] = record_ms, level
+        while state["next_ms"] < record_ms:
+            t_ms.append(state["next_ms"])
+            levels.append(state["level"])
+            state["next_ms"] += LIVE_STEP_MS
+        state["level"] = level
+    return t_ms, levels
+
 def _newest_recording():
     files = list(RECORDINGS_DIR.glob("*.bin"))
     if not files:
@@ -199,7 +218,7 @@ def _tail(path, follow=False):
             {
                 "type": "hello",
                 "file": path.name,
-                "interval_ns": interval_ns,
+                "interval_ns": interval_ns or int(LIVE_STEP_MS * 1e6),
                 "start_realtime_ns": start_rt,
             }
         )
@@ -210,6 +229,7 @@ def _tail(path, follow=False):
         end = f.seek(0, os.SEEK_END)
         offset = HEADER_SIZE + ((end - HEADER_SIZE) // SAMPLE_SIZE) * SAMPLE_SIZE
 
+        state = {"next_ms": None, "level": 0}
         while True:
             if follow and _newest_recording() != path:
                 return  # the logger started a new file; _follow_newest switches to it
@@ -222,6 +242,8 @@ def _tail(path, follow=False):
                 for t_ns, level in struct.iter_unpack(SAMPLE_FMT, data[:usable]):
                     t_ms.append((t_ns - start_mono) / 1e6)
                     levels.append(level)
+                if interval_ns == 0:
+                    t_ms, levels = _expand(zip(t_ms, levels), state)
                 _broadcast(json.dumps({"type": "samples", "t_ms": t_ms, "v": levels}))
             time.sleep(POLL_S)
 

@@ -1,302 +1,264 @@
-// Samples a GPIO pin at a fixed interval and writes raw structs to disk.
+// Records every level change on a GPIO pin and writes raw structs to disk.
 //
 // Usage:
-//   ./logger <output file>      [interval_us]                 one file, never rotated
-//   ./logger <output directory> [interval_us] [rotate_s]      new file every rotate_s
+//   ./logger <output directory>
 //
-// interval_us defaults to 1000. In directory mode, files are named by their UTC
-// start time (20261216T230000Z.bin) and a new one starts on every multiple of
-// rotate_s of wall-clock time (default 3600: on the hour). Sampling continues
-// across a rotation without skipping a slot.
+// The kernel reports each edge, so the program sleeps until the pin changes. If
+// the pin is quiet for a second, the unchanged level is recorded anyway, so a
+// dead signal can be told apart from a stopped logger.
 //
-// Environment: PWRLOG_GPIO_LINE overrides the GPIO line (default 17), for testing.
+// Files are named by their UTC start time (20261216T230000Z.bin), and a new one
+// starts every hour, on the hour.
 #include "log_format.h"
 
-#include <cerrno>
-#include <csignal>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <ctime>
+#include <errno.h>
 #include <fcntl.h>
+#include <iostream>
+#include <limits.h>
+#include <ostream>
 #include <linux/gpio.h>
-#include <string>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
-#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
-namespace {
+constexpr uint64_t s = 1'000'000'000; //(ratio) 1 second = 1,000,000,000 nanoseconds
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+// Cleared by the signal handler; the event loop exits when it goes to 0.
+static volatile sig_atomic_t keep_sampling = 1;
 
-constexpr const char* kGpioChipPath = "/dev/gpiochip0";
-constexpr unsigned int kDefaultGpioLineOffset = 17;  // BCM GPIO17, header pin 11
-constexpr uint64_t kNanosecondsPerSecond = 1'000'000'000;
-
-// Two clocks, for two different jobs:
-//
-// kTimestampClock stamps samples (and the header's start_monotonic_ns). It must
-// be CLOCK_MONOTONIC_RAW: it runs straight off the crystal and is never slewed.
-// CLOCK_MONOTONIC is slewed by NTP (up to 500 ppm) while correcting drift, and
-// since grid frequency is computed from the spacing of these timestamps, a
-// 500 ppm slew shows up as a ~30 mHz step in the measured frequency.
-//
-// kSchedulingClock times the sleeps and rotations. clock_nanosleep() does not
-// accept CLOCK_MONOTONIC_RAW, so scheduling stays on CLOCK_MONOTONIC. Slew there
-// only nudges *when* a sample is taken; the timestamp records when it really was.
-// Never compare a value from one clock with a value from the other.
-constexpr clockid_t kTimestampClock = CLOCK_MONOTONIC_RAW;
-constexpr clockid_t kSchedulingClock = CLOCK_MONOTONIC;
-
-// Command-line defaults and limits.
-constexpr long int kDefaultIntervalMicroseconds = 1000;
-constexpr long int kMinIntervalMicroseconds = 50;
-constexpr long int kMaxIntervalMicroseconds = 1'000'000;
-constexpr long int kDefaultRotateSeconds = 3600;
-constexpr long int kMaxRotateSeconds = 7 * 86400;  // one week
-
-// ---------------------------------------------------------------------------
-// Shutdown handling
-// ---------------------------------------------------------------------------
-
-// Cleared by the signal handler; the sampling loop exits when it goes to 0.
-volatile std::sig_atomic_t keep_running = 1;
-
-void handle_stop_signal(int signal_number) {
-    (void)signal_number;
-    keep_running = 0;
-}
-
-// ---------------------------------------------------------------------------
-// Time helpers
-// ---------------------------------------------------------------------------
-
-// Returns the current time of the given clock, in nanoseconds.
-uint64_t read_clock_ns(clockid_t clock_id) {
-    timespec time_now{};
-    clock_gettime(clock_id, &time_now);
-    return static_cast<uint64_t>(time_now.tv_sec) * kNanosecondsPerSecond + time_now.tv_nsec;
-}
-
-// Returns the monotonic-clock time at which wall-clock time next reaches a
-// multiple of rotate_seconds. Rotation is scheduled on the monotonic clock so
-// the loop's comparison is unaffected by wall-clock adjustments after this call.
-uint64_t next_rotation_monotonic_ns(uint64_t rotate_seconds) {
-    const uint64_t realtime_now_ns = read_clock_ns(CLOCK_REALTIME);
-    const uint64_t monotonic_now_ns = read_clock_ns(kSchedulingClock);
-    const uint64_t rotate_period_ns = rotate_seconds * kNanosecondsPerSecond;
-    // Next multiple of the period strictly after "now" on the wall clock.
-    const uint64_t next_boundary_realtime_ns = (realtime_now_ns / rotate_period_ns + 1) * rotate_period_ns;
-    // Translate "time until that boundary" onto the monotonic clock.
-    return monotonic_now_ns + (next_boundary_realtime_ns - realtime_now_ns);
-}
-
-// ---------------------------------------------------------------------------
-// GPIO
-// ---------------------------------------------------------------------------
-
-// Requests a single GPIO line as a pulled-down input.
-// Returns the line's file descriptor, or -1 on failure (after printing why).
-int open_gpio_input_line(unsigned int line_offset) {
-    const int chip_fd = open(kGpioChipPath, O_RDONLY | O_CLOEXEC);
-    if (chip_fd < 0) {
-        std::perror(kGpioChipPath);
-        return -1;
-    }
-
-    gpio_v2_line_request line_request{};
-    line_request.offsets[0] = line_offset;
-    line_request.num_lines = 1;
-    line_request.config.flags = GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN;
-    std::strncpy(line_request.consumer, "power_logger", sizeof(line_request.consumer) - 1);
-
-    const int ioctl_result = ioctl(chip_fd, GPIO_V2_GET_LINE_IOCTL, &line_request);
-    if (ioctl_result < 0) std::perror("requesting GPIO line");
-
-    // The line has its own fd (line_request.fd), so the chip fd is no longer needed.
-    close(chip_fd);
-    return ioctl_result < 0 ? -1 : line_request.fd;
-}
-
-// ---------------------------------------------------------------------------
-// Files
-// ---------------------------------------------------------------------------
-
-bool is_directory(const char* path) {
-    struct stat path_info{};
-    return stat(path, &path_info) == 0 && S_ISDIR(path_info.st_mode);
-}
-
-// Builds "<directory>/<UTC time now>.bin", e.g. dir/20261216T230000Z.bin.
-std::string make_timestamped_file_path(const std::string& directory) {
-    // Not time(): it reads a coarse clock that can still show the previous second
-    // right at a rotation boundary.
-    const time_t unix_seconds = static_cast<time_t>(read_clock_ns(CLOCK_REALTIME) / kNanosecondsPerSecond);
-    tm utc_time{};
-    gmtime_r(&unix_seconds, &utc_time);
-    char file_name[32];
-    std::strftime(file_name, sizeof(file_name), "%Y%m%dT%H%M%SZ.bin", &utc_time);
-    return directory + "/" + file_name;
-}
-
-// Creates a new recording file and writes its header; the header is also
-// returned through out_header. Returns nullptr on failure (after printing why).
-// Mode "x" means an existing file is never overwritten.
-std::FILE* open_recording_file(const std::string& file_path, uint64_t interval_ns, FileHeader& out_header) {
-    std::FILE* file = std::fopen(file_path.c_str(), "wbx");
-    if (!file) {
-        std::perror(file_path.c_str());
-        return nullptr;
-    }
-
-    out_header = FileHeader{};
-    std::memcpy(out_header.magic, "PWRLOG1", 8);  // 7 characters + terminating NUL
-    out_header.header_size = sizeof(FileHeader);
-    out_header.record_size = sizeof(Sample);
-    out_header.interval_ns = interval_ns;
-    // Both clocks are recorded so readers can map sample times to wall-clock time.
-    // start_monotonic_ns is on kTimestampClock, the same clock as the samples.
-    out_header.start_realtime_ns = read_clock_ns(CLOCK_REALTIME);
-    out_header.start_monotonic_ns = read_clock_ns(kTimestampClock);
-
-    // Flush immediately so the header is on disk even if we die before the first flush.
-    if (std::fwrite(&out_header, sizeof(out_header), 1, file) != 1 || std::fflush(file) != 0) {
-        std::perror(file_path.c_str());
-        std::fclose(file);
-        return nullptr;
-    }
-    return file;
-}
-
-}  // namespace
-
+// Command-line arguments:
+//   argv[0] = program's name
+//   argv[1] = output dir for files
 int main(int argc, char** argv) {
-    // -----------------------------------------------------------------------
-    // Parse and validate command-line arguments
-    // -----------------------------------------------------------------------
-    if (argc < 2 || argc > 4) {
-        std::fprintf(stderr, "usage: %s <output file | output dir> [interval_us] [rotate_s]\n", argv[0]);
+    if (argc != 2) {
+        std::cerr << "logger only takes 1 argument: the output directory" << std::endl;
         return 1;
     }
-    const char* output_path = argv[1];
+    const char* output_directory = argv[1];
+    const long int rotation_period_seconds = 3600;  // wtf does this do?
 
-    const long int interval_us = argc >= 3 ? std::strtol(argv[2], nullptr, 10) : kDefaultIntervalMicroseconds;
-    if (interval_us < kMinIntervalMicroseconds || interval_us > kMaxIntervalMicroseconds) {
-        std::fprintf(stderr, "interval_us must be between 50 and 1000000\n");
+    // Linux I/O is done via file descriptors (fd)
+    /*A file descriptor is an integer and it lives in a table (fd table) that is unique to each process on
+     the computer. The int is an index of the array/table where the index's value is the I/O object.
+     The kernel keeps one array for each process, and each slot holds a pointer to an open file object:
+    your process's table (in kernel memory)
+      [0] → keyboard / standard input
+      [1] → standard output
+      [2] → standard error
+      [3] → GPIO line
+      [4] → your recording file
+
+        none of this is synchronized across processes so 3 in this process might have a different
+        file object. Here file doesn't necessarily mean something on disk, though it could, it just means
+        any struct you can do I/O on that's exposed by the kernel: GPIO pins, keyboards, actual disk files, etc.*/
+    const int gpio_chip_fd = open("/dev/gpiochip0", O_RDONLY | O_CLOEXEC);
+    if (gpio_chip_fd < 0) {
+        perror("/dev/gpiochip0");
         return 1;
     }
-    const uint64_t sample_interval_ns = static_cast<uint64_t>(interval_us) * 1000;
 
-    // A directory as the output path turns on rotation.
-    const bool rotation_enabled = is_directory(output_path);
-    const bool rotate_arg_given = argc == 4;
-    const long int rotate_seconds = rotate_arg_given ? std::strtol(argv[3], nullptr, 10) : kDefaultRotateSeconds;
-    if (rotate_arg_given && !rotation_enabled) {
-        std::fprintf(stderr, "rotate_s needs an output directory\n");
+    // Ask for line 17 as a pulled-down input, with an event on both edges.
+    gpio_v2_line_request gpio_line_request{};
+    gpio_line_request.offsets[0] = 17;  // BCM GPIO17 trace runs to header pin 11
+    gpio_line_request.num_lines = 1;
+    gpio_line_request.config.flags = GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN |
+                                     GPIO_V2_LINE_FLAG_EDGE_RISING | GPIO_V2_LINE_FLAG_EDGE_FALLING;
+    // Room for several seconds of edges in case a slow disk write delays us.
+    gpio_line_request.event_buffer_size = 1024;
+    strncpy(gpio_line_request.consumer, "power_logger", sizeof(gpio_line_request.consumer) - 1);
+
+    if (ioctl(gpio_chip_fd, GPIO_V2_GET_LINE_IOCTL, &gpio_line_request) < 0) {
+        perror("requesting GPIO line");
         return 1;
     }
-    if (rotate_seconds < 1 || rotate_seconds > kMaxRotateSeconds) {
-        std::fprintf(stderr, "rotate_s must be between 1 and 604800\n");
+    // The line has its own fd (gpio_line_request.fd), so the chip fd is no longer needed.
+    close(gpio_chip_fd);
+    const int gpio_line_file_descriptor = gpio_line_request.fd;
+
+    // We're going to wait for interrupts for rising/falling edges from the OS instead of polling the pin.
+    // This next section gets the level before the first edge.
+    gpio_v2_line_values initial_values{};
+    initial_values.mask = 1; //masks for the first (only) GPIO line we requested above
+
+    // ioctl (io control) is a wrapper for all io in linux. So this check would exist if you where trying to
+    // set up access to any file descriptor. It returns a negative number if it's busy.
+    //ioctl() operates on file descriptors based on the macro's value in the 2nd argument
+    //the 2nd argument determines what the 3rd argument's type is. (uses [...] for argument 3) Because it's a wrapper
+    //around any interface, argument 3 isn't known and totally depends on arguments 1 & 2. This is to make it easier
+    //for people writing device drivers to have a generic interface for us to use.
+    //GPIO_V2_LINE_GET_VALUES_IOCTL copies the pin's current state into initial_values address
+    if (ioctl(gpio_line_file_descriptor, GPIO_V2_LINE_GET_VALUES_IOCTL, &initial_values) < 0) {
+        perror("reading GPIO line"); //perror prints the actual error after the message we pass it
         return 1;
     }
+    /*& [bitwise operator] compares two numbers bit by bit and keeps only the bits that are 1 in both.
+     *The number 1 has only bit 0 (far right) set, so everything else is discarded:
 
-    // -----------------------------------------------------------------------
-    // Open the GPIO line and the first recording file
-    // -----------------------------------------------------------------------
-    unsigned int gpio_line_offset = kDefaultGpioLineOffset;
-    if (const char* line_override = std::getenv("PWRLOG_GPIO_LINE")) {
-        gpio_line_offset = std::strtoul(line_override, nullptr, 10);
-    }
-    const int gpio_line_fd = open_gpio_input_line(gpio_line_offset);
-    if (gpio_line_fd < 0) return 1;
+        bits = 5     0101          bits = 4     0100
+           1         0001             1         0001
+        bits & 1     0001  → 1     bits & 1     0000  → 0
 
-    const std::string output_directory = rotation_enabled ? output_path : "";
-    FileHeader current_header{};
-    std::FILE* current_file = open_recording_file(
-        rotation_enabled ? make_timestamped_file_path(output_directory) : output_path,
-        sample_interval_ns, current_header);
-    if (!current_file) return 1;
-    bool no_errors = true;  // set false on any I/O failure; stops the loop
+        initial_values.bits is a __u64 which is the kernel's uint64_t equivalent & they are both 8 byte
+        ints so we can do bitwise operations on them safely.*/
+    uint8_t current_level = initial_values.bits & 1; //set to either 1 or 0 depending on the kernel's response
 
-    std::signal(SIGINT, handle_stop_signal);
-    std::signal(SIGTERM, handle_stop_signal);
+    //todo: i will change all of this. I hate it
+    FILE* current_file = nullptr;  // opened on the first pass of the loop
+    uint64_t next_rotation_deadline_ns = 0;  // 0 = due immediately
+    uint64_t last_flush_sample_clock_ns = 0;
+    bool no_io_errors = true;  // set false on any I/O failure; stops the loop
 
-    // -----------------------------------------------------------------------
-    // Sampling loop
-    // -----------------------------------------------------------------------
-    // All times are in nanoseconds. next_sample_due_ns and next_rotation_due_ns
-    // are on kSchedulingClock; sample.monotonic_ns and last_flush_ns are on
-    // kTimestampClock. The first sample is due now, right after the header.
-    uint64_t next_sample_due_ns = read_clock_ns(kSchedulingClock);
-    uint64_t last_flush_ns = current_header.start_monotonic_ns;
-    // With rotation off, the deadline is "never".
-    uint64_t next_rotation_due_ns = rotation_enabled ? next_rotation_monotonic_ns(rotate_seconds) : UINT64_MAX;
+    //todo: look at this
+    signal(SIGINT, [](int) { keep_sampling = 0; });
+    signal(SIGTERM, [](int) { keep_sampling = 0; });
 
-    while (keep_running && no_errors) {
-        // Sleep until an absolute deadline (not a relative delay) so that timing
-        // error does not accumulate from one sample to the next.
-        const timespec wake_time{static_cast<time_t>(next_sample_due_ns / kNanosecondsPerSecond),
-                                 static_cast<long int>(next_sample_due_ns % kNanosecondsPerSecond)};
-        const int sleep_result = clock_nanosleep(kSchedulingClock, TIMER_ABSTIME, &wake_time, nullptr);
-        // Interrupted by a signal: go back and recheck keep_running.
-        if (sleep_result == EINTR) continue;
+    // this gpio_watch object is what the kernel sets to tell us something has changed.
+    // "polling" is misleading here. POLLIN is a macro who's value is = 1 which means there is something interesting
+    // to read.
+    // happens. This gpio_watch.revents short int is what the kernel is going to write to when something interesting
+    // happens. We set the file descriptor we want to watch in arg 1, what should wake the process from sleep in arg 2,
+    // (a new poll | theres more macros in bits/poll.h that could be set to wake this program) and in argument 3 we
+    // initialize it as any integer value. In our case, we're expecting .revents to return 1 (new poll event which
+    // the POLLIN macro evaluates to), or 8 (error event which, the POLLERR macro evaluates to). While it *should
+    // return one of the error codes, it can also return multiple. So it could xor 1 | 8 as 9 so, we'll need to
+    // use a bitmask with bit to tease that out.
+    pollfd gpio_watch{gpio_line_file_descriptor, 0};
+    uint32_t last_event_number = 0;  // the kernel numbers this line's events from 1
 
-        // Read the pin. mask = 1 selects line 0 of our one-line request.
-        gpio_v2_line_values line_values{};
-        line_values.mask = 1;
-        if (ioctl(gpio_line_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &line_values) < 0) {
-            std::perror("reading GPIO line");
-            no_errors = false;
+    while (keep_sampling && no_io_errors) {
+        // Start a new recording file: on the first pass, then every hour on the hour.
+        timespec monotonic_now{};
+        clock_gettime(CLOCK_MONOTONIC, &monotonic_now);
+        const uint64_t monotonic_ns = static_cast<uint64_t>(monotonic_now.tv_sec) * s + monotonic_now.tv_nsec;
+
+        if (monotonic_ns >= next_rotation_deadline_ns) {
+            timespec system_now{};
+            clock_gettime(CLOCK_REALTIME, &system_now);
+            const uint64_t system_ns = static_cast<uint64_t>(system_now.tv_sec) * s + system_now.tv_nsec;
+            timespec raw_now{};
+            clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
+            const uint64_t raw_ns = static_cast<uint64_t>(raw_now.tv_sec) * s + raw_now.tv_nsec;
+
+            // <output directory>/<UTC time>.bin, e.g. recordings/20261216T230000Z.bin
+            tm utc_calendar_time{};
+            gmtime_r(&system_now.tv_sec, &utc_calendar_time);
+            char file_name[32];
+            strftime(file_name, sizeof(file_name), "%Y%m%dT%H%M%SZ.bin", &utc_calendar_time);
+            char file_path[PATH_MAX];
+            snprintf(file_path, sizeof(file_path), "%s/%s", output_directory, file_name);
+
+            FileHeader header{};
+            memcpy(header.file_type_signature, "PWRLOG1", 8);  // 7 characters + terminating NUL
+            header.header_size_bytes = sizeof(FileHeader);
+            header.sample_size_bytes = sizeof(Sample);
+            header.requested_sample_interval_ns = 0;  // 0 = one record per edge
+            header.file_opened_system_time_unix_ns = system_ns;
+            header.file_opened_sample_clock_ns = raw_ns;
+
+            // Mode "x" means an existing file is never overwritten.
+            FILE* new_file = fopen(file_path, "wbx");
+            // Flush the header at once so it is on disk even if we die early.
+            if (new_file && (fwrite(&header, sizeof(header), 1, new_file) != 1 || fflush(new_file) != 0)) {
+                fclose(new_file);
+                new_file = nullptr;
+            }
+
+            if (new_file) {
+                const bool is_first_file = current_file == nullptr;
+                if (!is_first_file && fclose(current_file) != 0) perror("closing finished recording");
+                current_file = new_file;
+                if (is_first_file) {
+                    // Record the level we started with.
+                    const Sample sample{raw_ns, current_level, {}};
+                    no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
+                    last_flush_sample_clock_ns = raw_ns;
+                }
+            } else {
+                perror(file_path);
+                if (!current_file) {
+                    no_io_errors = false;
+                    break;
+                }
+                // Keep logging to the old file rather than lose data.
+                fprintf(stderr, "rotation failed; continuing in the current file\n");
+            }
+
+            // Next hour boundary on the wall clock, expressed on the monotonic clock.
+            const uint64_t rotation_period_ns = rotation_period_seconds * s;
+            next_rotation_deadline_ns = monotonic_ns + (rotation_period_ns - system_ns % rotation_period_ns);
+        }
+
+        // Sleep until the pin changes, or for one second.
+        const int ready = poll(&gpio_watch, 1, 1000);
+        if (ready < 0) {
+            // Interrupted by a signal: go back and recheck keep_sampling.
+            if (errno == EINTR) continue;
+            perror("waiting for GPIO events");
+            no_io_errors = false;
             break;
         }
 
-        // Stamp the sample with the time it was actually taken, not the time it
-        // was scheduled for, so scheduling jitter is visible in the data.
-        Sample sample{};
-        sample.monotonic_ns = read_clock_ns(kTimestampClock);
-        sample.level = line_values.bits & 1;
-        no_errors = std::fwrite(&sample, sizeof(sample), 1, current_file) == 1;
-
-        // Flush once a second so a power cut loses little.
-        if (sample.monotonic_ns - last_flush_ns >= kNanosecondsPerSecond) {
-            no_errors = no_errors && std::fflush(current_file) == 0;
-            last_flush_ns = sample.monotonic_ns;
-        }
-
-        // Rotate right after a sample, so the next slot lands in the new file.
-        if (no_errors && read_clock_ns(kSchedulingClock) >= next_rotation_due_ns) {
-            FileHeader new_header{};
-            std::FILE* new_file = open_recording_file(make_timestamped_file_path(output_directory),
-                                                      sample_interval_ns, new_header);
-            if (new_file) {
-                if (std::fclose(current_file) != 0) std::perror("closing finished recording");
-                current_file = new_file;
-                current_header = new_header;
-            } else {
-                // Keep logging to the old file rather than lose samples.
-                std::fprintf(stderr, "rotation failed; continuing in the current file\n");
+        uint64_t newest_record_ns = 0;
+        if (ready == 0) {
+            // Quiet for a second: record that the level has not changed.
+            timespec raw_now{};
+            clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
+            newest_record_ns = static_cast<uint64_t>(raw_now.tv_sec) * s + raw_now.tv_nsec;
+            const Sample sample{newest_record_ns, current_level, {}};
+            no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
+        } else {
+            gpio_v2_line_event events[64];
+            const ssize_t bytes_read = read(gpio_line_file_descriptor, events, sizeof(events));
+            if (bytes_read < static_cast<ssize_t>(sizeof(events[0]))) {
+                if (bytes_read < 0 && errno == EINTR) continue;
+                perror("reading GPIO events");
+                no_io_errors = false;
+                break;
             }
-            // Schedule the next rotation whether or not this one succeeded.
-            next_rotation_due_ns = next_rotation_monotonic_ns(rotate_seconds);
+
+            // The kernel stamps each edge on CLOCK_MONOTONIC when it happens.
+            // Subtracting the edge's age from the raw clock moves that time onto
+            // the raw clock, however late we are in reading the event.
+            timespec raw_now{};
+            clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
+            const uint64_t raw_now_ns = static_cast<uint64_t>(raw_now.tv_sec) * s + raw_now.tv_nsec;
+            timespec event_clock_now{};
+            clock_gettime(CLOCK_MONOTONIC, &event_clock_now);
+            const uint64_t monotonic_now_ns =
+                static_cast<uint64_t>(event_clock_now.tv_sec) * s + event_clock_now.tv_nsec;
+
+            const size_t event_count = static_cast<size_t>(bytes_read) / sizeof(events[0]);
+            for (size_t i = 0; i < event_count && no_io_errors; ++i) {
+                if (events[i].line_seqno != last_event_number + 1) {
+                    fprintf(stderr, "lost %u GPIO events\n", events[i].line_seqno - last_event_number - 1);
+                }
+                last_event_number = events[i].line_seqno;
+                current_level = events[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE;
+                newest_record_ns = raw_now_ns - (monotonic_now_ns - events[i].timestamp_ns);
+                const Sample sample{newest_record_ns, current_level, {}};
+                no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
+            }
         }
 
-        // Schedule the next sample. If we fell behind, skip the missed slots
-        // instead of reading in a burst.
-        next_sample_due_ns += sample_interval_ns;
-        const uint64_t time_after_sample_ns = read_clock_ns(kSchedulingClock);
-        if (next_sample_due_ns <= time_after_sample_ns) {
-            const uint64_t missed_slots = (time_after_sample_ns - next_sample_due_ns) / sample_interval_ns + 1;
-            next_sample_due_ns += missed_slots * sample_interval_ns;
+        // Flush once a second. This hands the data to the kernel, which writes
+        // it to the card later, so a power cut can still lose about 30 seconds.
+        if (newest_record_ns >= last_flush_sample_clock_ns + s) {
+            no_io_errors = no_io_errors && fflush(current_file) == 0;
+            last_flush_sample_clock_ns = newest_record_ns;
         }
     }
 
     // -----------------------------------------------------------------------
     // Shutdown
     // -----------------------------------------------------------------------
-    if (std::fclose(current_file) != 0) no_errors = false;
-    close(gpio_line_fd);
-    if (!no_errors) std::fprintf(stderr, "logging stopped because of an error\n");
-    return no_errors ? 0 : 1;
+    if (current_file && fclose(current_file) != 0) no_io_errors = false;
+    close(gpio_line_file_descriptor);
+    if (!no_io_errors) fprintf(stderr, "logging stopped because of an error\n");
+    return no_io_errors ? 0 : 1;
 }

@@ -71,13 +71,17 @@ def analyze(path):
     t = rec["t"].astype(np.float64) / 1e9 - mono0          # seconds since recording start
     v = rec["v"]
 
-    # Missed samples (logger stalls).
-    dt = np.diff(t)
-    missed = int(np.sum(np.round(dt[dt > 1.5 * interval] / interval) - 1))
+    # interval 0: one record per edge (plus one per second while the pin is quiet).
+    edge_mode = interval == 0
 
-    # Rising-edge (zero-crossing) times: midpoint between the 0 and the 1 sample.
+    # Missed samples (logger stalls). Not meaningful for edge recordings.
+    dt = np.diff(t)
+    missed = 0 if edge_mode else int(np.sum(np.round(dt[dt > 1.5 * interval] / interval) - 1))
+
+    # Rising-edge (zero-crossing) times. Edge records carry the time itself; for
+    # sampled recordings take the midpoint between the 0 and the 1 sample.
     r = np.flatnonzero((v[:-1] == 0) & (v[1:] == 1))
-    edges = (t[r] + t[r + 1]) / 2
+    edges = t[r + 1] if edge_mode else (t[r] + t[r + 1]) / 2
 
     first_s = int(np.ceil(t[0] + rt0))
     last_s = int(np.floor(t[-1] + rt0))
@@ -110,7 +114,12 @@ def analyze(path):
     s_hi = np.searchsorted(t, rel + 0.5)
     n_samples = s_hi - s_lo
     n_edges = np.searchsorted(edges, rel + 0.5) - np.searchsorted(edges, rel - 0.5)
-    expected = 1.0 / interval
+    if edge_mode:
+        # A running logger writes at least once a second, signal or not.
+        n_samples = (np.searchsorted(t, rel + 1.5) > np.searchsorted(t, rel - 1.5)).astype(int)
+        expected = 1.0
+    else:
+        expected = 1.0 / interval
 
     valid = f[~np.isnan(f)]
     nominal = 60.0

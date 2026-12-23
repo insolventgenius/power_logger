@@ -89,20 +89,25 @@ Header, 40 bytes, at offset 0 (`struct` format `<8sIIQQQ`):
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 8 | magic, always `PWRLOG1\0` |
-| 8 | 4 | header_size (always 40) |
-| 12 | 4 | record_size (always 16) |
-| 16 | 8 | interval_ns |
-| 24 | 8 | start_realtime_ns (Unix time, ns) |
-| 32 | 8 | start_monotonic_ns |
+| 0 | 8 | file_type_signature, always `PWRLOG1\0` |
+| 8 | 4 | header_size_bytes (always 40) |
+| 12 | 4 | sample_size_bytes (always 16) |
+| 16 | 8 | requested_sample_interval_ns; `0` means one record per edge (see below) |
+| 24 | 8 | file_opened_system_time_unix_ns (Unix time, ns) |
+| 32 | 8 | file_opened_sample_clock_ns |
 
 Then zero or more records, 16 bytes each (`struct` format `<QB7x`):
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 8 | monotonic_ns (when the pin was read) |
-| 8 | 1 | level (0 or 1) |
+| 0 | 8 | pin_read_sample_clock_ns (when the pin was read) |
+| 8 | 1 | gpio_pin_level (0 or 1) |
 | 9 | 7 | padding |
+
+When `requested_sample_interval_ns` is `0`, each record is a level change and
+`gpio_pin_level` is the level after it. A record repeating the previous level is
+written when the pin has been quiet for one second. Records are not evenly
+spaced, so take the duration from the timestamps.
 
 Sample count = `(file_size - 40) / 16`, rounded down. A truncated last record is ignored.
 
