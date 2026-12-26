@@ -2,10 +2,10 @@
  * Timing explained
  * The system clock uses NTP: Network Time Protocol which nudges the system clock periodically to sync with network time globally.
  * If we use the systime, one of those nudges may make a zero cross look earlier/later than it actually was. So we need to use the
- * pi's internal clock which is based on a little quartz stone that vibrates at some rythm. Its not perfect, it drifts ~1s a day but its
- * not going to drift much between gpio events. The gpio event does in fact come with a timestamp so we dont have to track that ourselves,
- * nor would we want to because our methodology here involves sleeping the thread and waiting for linux signal interupts to let us know somthing
- * has happened and we wouldnt want the time the thread took to wake to be in our measurement. The issue with the timestamp that the gpio header
+ * pi's internal clock which is based on a little quartz stone that vibrates at some rhythm. It's not perfect, it drifts ~1s a day but its
+ * not going to drift much between gpio events. The gpio event does in fact come with a timestamp so we don't have to track that ourselves,
+ * nor would we want to because our methodology here involves sleeping in poll() until the kernel has a GPIO event for us,
+ * and we wouldn't want the time the thread took to wake to be in our measurement. The issue with the timestamp that the gpio header
  * reports is that it's the corrected NTP systime: __aligned_u64 timestamp_ns;
  * via gpio.h:
     struct gpio_v2_line_event {
@@ -16,7 +16,9 @@
 	__u32 line_seqno;
 	__u32 padding[6];
 };
-
+ * So my idea to correct for this is to have a second sleepless thread running in the background that compares the NTP corrected time CLOCK_MONOTONIC
+ * to CLOCK_MONOTONIC_RAW and then map one to the other. When I get the interrupt from the OS, we can use the CLOCK_MONOTONIC timestamp (timestamp_ns) as
+ * the key for a CLOCK_MONOTONIC_RAW value which we can use to measure the time between zero cross signals.
  */
 #include "log_format.h"
 
@@ -38,6 +40,12 @@
 
 constexpr uint64_t ratio = 1'000'000'000; //(ratio) 1 second = 1,000,000,000 nanoseconds
 
+// Set by the signal handler, read by the main loop.
+volatile sig_atomic_t stop_requested = 0;
+
+void request_stop(int) {
+    stop_requested = 1;
+}
 
 // Command-line arguments:
 //   argv[0] = program's name
@@ -161,7 +169,21 @@ int main(int argc, char** argv) {
     pollfd gpio_watch{gpio_line_file_descriptor, POLLIN, 0};
     uint32_t last_event_number = 0;  // the kernel numbers this line's events from 1
 
-    while (no_io_errors) {
+    // On Ctrl+C (SIGINT) or SIGTERM, leave the loop so the recording is flushed and closed.
+    // sa_flags stays 0 (no SA_RESTART), so a signal also cuts a sleeping poll() short.
+    struct sigaction stop_action{};
+    stop_action.sa_handler = request_stop;
+    sigaction(SIGINT, &stop_action, nullptr);
+    sigaction(SIGTERM, &stop_action, nullptr);
+
+    //while loop sets these on each interrupt:
+    uint64_t now_raw_ns = 0; //raw time now
+    uint64_t now_ntp_ns = 0; //network time now
+    uint64_t last_raw_ns = 0; //raw time in the last loop
+    uint64_t last_ntp_ns = 0; //network time in the last loop
+
+
+    while (no_io_errors && !stop_requested) {
         // Start a new recording file: on the first pass, then every hour on the hour.
         timespec monotonic_now{};
         clock_gettime(CLOCK_MONOTONIC, &monotonic_now);
@@ -257,23 +279,26 @@ int main(int argc, char** argv) {
             // the raw clock, however late we are in reading the event.
             timespec raw_now{};
             clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-            const uint64_t raw_now_ns = static_cast<uint64_t>(raw_now.tv_sec) * ratio + raw_now.tv_nsec;
+            now_raw_ns = static_cast<uint64_t>(raw_now.tv_sec) * ratio + raw_now.tv_nsec;
             timespec event_clock_now{};
             clock_gettime(CLOCK_MONOTONIC, &event_clock_now);
-            const uint64_t monotonic_now_ns =
-                static_cast<uint64_t>(event_clock_now.tv_sec) * ratio + event_clock_now.tv_nsec;
+            now_ntp_ns = static_cast<uint64_t>(event_clock_now.tv_sec) * ratio + event_clock_now.tv_nsec;
 
             const size_t event_count = static_cast<size_t>(bytes_read) / sizeof(events[0]);
-            for (size_t i = 0; i < event_count && no_io_errors; ++i) {
-                if (events[i].line_seqno != last_event_number + 1) {
-                    fprintf(stderr, "lost %u GPIO events\n", events[i].line_seqno - last_event_number - 1);
+            if (no_io_errors) {
+                for (size_t i = 0; i < event_count; ++i) {
+                    if (events[i].line_seqno > last_event_number + 1) {
+                        fprintf(stderr, "lost %u GPIO events\n", events[i].line_seqno - last_event_number - 1);
+                    }
+                    last_event_number = events[i].line_seqno;
+                    current_level = events[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE; //0 or 1
+                    newest_record_ns = now_raw_ns - (now_ntp_ns - events[i].timestamp_ns);
+                    const Sample sample{newest_record_ns, current_level, {}};
+                    no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
                 }
-                last_event_number = events[i].line_seqno;
-                current_level = events[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE;
-                newest_record_ns = raw_now_ns - (monotonic_now_ns - events[i].timestamp_ns);
-                const Sample sample{newest_record_ns, current_level, {}};
-                no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
             }
+            last_raw_ns = now_raw_ns;
+            last_ntp_ns = now_ntp_ns;
         }
 
         // Flush once a second. This hands the data to the kernel, which writes
