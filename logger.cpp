@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <iostream>
-#include <limits.h>
 #include <ostream>
 #include <linux/gpio.h>
 #include <poll.h>
@@ -34,8 +33,7 @@ int main(int argc, char** argv) {
         std::cerr << "logger only takes 1 argument: the output directory" << std::endl;
         return 1;
     }
-    const char* output_directory = argv[1];
-    const long int rotation_period_seconds = 3600;  // wtf does this do?
+    std::string output_directory = std::string(argv[1]);
 
     // Linux I/O is done via file descriptors (fd)
     /*A file descriptor is an integer and it lives in a table (fd table) that is unique to each process on
@@ -180,7 +178,7 @@ int main(int argc, char** argv) {
             break;
         }
 
-        // Read both clocks on every wake, whether or not there are events.
+        // CLOCK_MONOTONIC is the NTP corrected clock and CLOCK_MONOTONIC_RAW is the uncorrected clock. Both count upwards starting at boot
         timespec raw_now;
         clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
         long int raw_now_sec = raw_now.tv_sec;
@@ -189,6 +187,11 @@ int main(int argc, char** argv) {
         clock_gettime(CLOCK_MONOTONIC, &ntp_now);
         long int ntp_now_sec = ntp_now.tv_sec;
         long int ntp_now_ns = ntp_now.tv_nsec;
+        // CLOCK_REALTIME is the system clock that counts up from 1970, not boot
+        timespec wall_clock;
+        clock_gettime(CLOCK_REALTIME, &wall_clock);
+        long int wall_clock_s = wall_clock.tv_sec;
+        long int wall_clock_ns = wall_clock.tv_nsec;
 
         long int delta_sec = raw_now_sec - ntp_now_sec;
         long int delta_ns = delta_sec * ratio + (raw_now_ns - ntp_now_ns); //returns a nominal drift value for the entirety of the computer's uptime

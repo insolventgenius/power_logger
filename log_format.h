@@ -1,5 +1,3 @@
-// On-disk layout: one FileHeader, then Sample records until end of file.
-// Raw structs, native byte order (little-endian on both the Pi and x86).
 #pragma once
 
 #include <chrono>
@@ -16,7 +14,7 @@ struct PowerLogRecord {
 };
 
 struct PowerLogFile {
-    uint64_t systime_at_start; //sys clock via the internet's sync
+    long int systime_at_start; //sys clock via the internet's sync
     PowerLogRecord records[60000]; //1 min of 1ms spaced readings
 };
 
