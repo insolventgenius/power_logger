@@ -176,11 +176,15 @@ int main(int argc, char** argv) {
     sigaction(SIGINT, &stop_action, nullptr);
     sigaction(SIGTERM, &stop_action, nullptr);
 
-    //while loop sets these on each interrupt:
-    uint64_t now_raw_ns = 0; //raw time now
-    uint64_t now_ntp_ns = 0; //network time now
-    uint64_t last_raw_ns = 0; //raw time in the last loop
-    uint64_t last_ntp_ns = 0; //network time in the last loop
+    // delta is CLOCK_MONOTONIC_RAW minus CLOCK_MONOTONIC. Each wake compares it with the previous wake's
+    // to see how fast NTP is moving it. Take the first reading now so the first comparison is a real one.
+    timespec raw_now{};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
+    timespec ntp_now{};
+    clock_gettime(CLOCK_MONOTONIC, &ntp_now);
+    int64_t prev_delta_ns = static_cast<int64_t>(raw_now.tv_sec - ntp_now.tv_sec) * static_cast<int64_t>(ratio)
+                            + (raw_now.tv_nsec - ntp_now.tv_nsec);
+    int64_t prev_ntp_total_ns = static_cast<int64_t>(ntp_now.tv_sec) * static_cast<int64_t>(ratio) + ntp_now.tv_nsec;
 
 
     while (no_io_errors && !stop_requested) {
@@ -256,12 +260,25 @@ int main(int argc, char** argv) {
             break;
         }
 
+        // Read both clocks on every wake, whether or not there are events.
+        clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
+        const int64_t raw_now_sec = raw_now.tv_sec;
+        const int64_t raw_now_ns = raw_now.tv_nsec;
+        clock_gettime(CLOCK_MONOTONIC, &ntp_now);
+        const int64_t ntp_now_sec = ntp_now.tv_sec;
+        const int64_t ntp_now_ns = ntp_now.tv_nsec;
+
+        const int64_t delta_sec = raw_now_sec - ntp_now_sec;
+        const int64_t delta_ns = delta_sec * static_cast<int64_t>(ratio) + (raw_now_ns - ntp_now_ns);
+        const int64_t incremental_change = prev_delta_ns - delta_ns;
+        const int64_t ntp_total_ns = ntp_now_sec * static_cast<int64_t>(ratio) + ntp_now_ns;
+        // Change in delta per nanosecond since the previous wake.
+        const double delta_rate = -static_cast<double>(incremental_change) / (ntp_total_ns - prev_ntp_total_ns);
+
         uint64_t newest_record_ns = 0;
         if (ready == 0) {
             // Quiet for a second: record that the level has not changed.
-            timespec raw_now{};
-            clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-            newest_record_ns = static_cast<uint64_t>(raw_now.tv_sec) * ratio + raw_now.tv_nsec;
+            newest_record_ns = static_cast<uint64_t>(raw_now_sec) * ratio + raw_now_ns;
             const Sample sample{newest_record_ns, current_level, {}};
             no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
         } else {
@@ -274,16 +291,6 @@ int main(int argc, char** argv) {
                 break;
             }
 
-            // The kernel stamps each edge on CLOCK_MONOTONIC when it happens.
-            // Subtracting the edge's age from the raw clock moves that time onto
-            // the raw clock, however late we are in reading the event.
-            timespec raw_now{};
-            clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-            now_raw_ns = static_cast<uint64_t>(raw_now.tv_sec) * ratio + raw_now.tv_nsec;
-            timespec event_clock_now{};
-            clock_gettime(CLOCK_MONOTONIC, &event_clock_now);
-            now_ntp_ns = static_cast<uint64_t>(event_clock_now.tv_sec) * ratio + event_clock_now.tv_nsec;
-
             const size_t event_count = static_cast<size_t>(bytes_read) / sizeof(events[0]);
             if (no_io_errors) {
                 for (size_t i = 0; i < event_count; ++i) {
@@ -292,14 +299,20 @@ int main(int argc, char** argv) {
                     }
                     last_event_number = events[i].line_seqno;
                     current_level = events[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE; //0 or 1
-                    newest_record_ns = now_raw_ns - (now_ntp_ns - events[i].timestamp_ns);
+                    // The kernel stamps each edge on CLOCK_MONOTONIC. Add the delta as it was at that moment
+                    // to get the raw time. since_now is negative: the edge happened before the clocks were read.
+                    const int64_t event_ntp_ns = static_cast<int64_t>(events[i].timestamp_ns);
+                    const int64_t since_now = event_ntp_ns - ntp_total_ns;
+                    const int64_t event_delta_ns = delta_ns + static_cast<int64_t>(delta_rate * since_now);
+                    newest_record_ns = static_cast<uint64_t>(event_ntp_ns + event_delta_ns);
                     const Sample sample{newest_record_ns, current_level, {}};
                     no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
                 }
             }
-            last_raw_ns = now_raw_ns;
-            last_ntp_ns = now_ntp_ns;
         }
+
+        prev_delta_ns = delta_ns;
+        prev_ntp_total_ns = ntp_total_ns;
 
         // Flush once a second. This hands the data to the kernel, which writes
         // it to the card later, so a power cut can still lose about 30 seconds.
