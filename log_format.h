@@ -6,17 +6,19 @@
 #include <time.h>
 #include <stdio.h>
 
-//todo: come up with a file format.
+#define RECORD_COUNT 4096
 
 struct PowerLogRecord {
-    uint64_t systime_hw_offset; //in nanoseconds, 8 bytes
-    uint8_t  gpio_pin_state; //1 byte
+    long int record_timestamp_ntp; //wall clock
+    int event_type; //0 = none, GPIO_V2_LINE_EVENT_RISING_EDGE = 1, GPIO_V2_LINE_EVENT_FALLING_EDGE = 2,
+    long long record_timestamp_adj; //adjusted using raw clock
 };
 
 struct PowerLogFile {
-    long int systime_at_start; //sys clock via the internet's sync
-    PowerLogRecord records[60000]; //1 min of 1ms spaced readings
+    long int start_timestamp; //wall clock; unix epoch; in nanoseconds
+    PowerLogRecord records[RECORD_COUNT];
+    int index;
 };
 
-static_assert(sizeof(FileHeader) == 40);
-static_assert(sizeof(Sample) == 16);
+static_assert(sizeof(PowerLogFile) == 40);
+static_assert(sizeof(PowerLogRecord) == 16);

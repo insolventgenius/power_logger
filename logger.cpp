@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <ostream>
+#include <string>
 #include <linux/gpio.h>
 #include <poll.h>
 #include <signal.h>
@@ -25,6 +26,23 @@ void request_stop(int) {
     stop_requested = 1;
 }
 
+
+//ts = CLOCK_REALTIME, returns MM-DD-YYYY_HH-MM
+std::string clock_to_date(timespec ts) {
+    tm utc{};
+    gmtime_r(&ts.tv_sec, &utc); // fills in utc's year, month, day, hour and minute (UTC)
+
+    char text[64];
+    snprintf(text, sizeof(text), "%02d-%02d-%04d_%02d-%02d",
+             utc.tm_mon + 1,     // tm_mon counts from 0
+             utc.tm_mday,
+             utc.tm_year + 1900, // tm_year counts from 1900
+             utc.tm_hour,
+             utc.tm_min);
+    return text; // copies text into a new std::string
+}
+
+
 // Command-line arguments:
 //   argv[0] = program's name
 //   argv[1] = output dir for files
@@ -34,6 +52,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string output_directory = std::string(argv[1]);
+
 
     // Linux I/O is done via file descriptors (fd)
     /*A file descriptor is an integer and it lives in a table (fd table) that is unique to each process on
@@ -105,10 +124,6 @@ int main(int argc, char** argv) {
     close(gpio_chip_fd);
     const int gpio_line_file_descriptor = gpio_line_request.fd;
 
-    // We're going to wait for interrupts for rising/falling edges from the OS instead of polling the pin.
-    // Nothing is recorded until the first edge arrives, so the level is always one an event reported.
-    uint8_t current_level = 0;  // set by each edge event
-
     int io_error = 0;  // 0 = good, otherwise the errno value of the I/O failure; stops the loop
 
     // this gpio_watch object is what the kernel sets to tell us something has changed.
@@ -151,26 +166,19 @@ int main(int argc, char** argv) {
     };
 
      * So we need some way to approximate how what the CLOCK_MONOTONIC_RAW  read at the time of the gpio event. Obviously dedicated hardware
-     * would be the best thing, but we don't have that. The solution I have come up with is to keep the CLOCK_MONOTONIC_RAW and
-     * CLOCK_MONOTONIC timestamps everytime the thread wakes up, figure out that difference, which gives us the accum drift from boot until now,
-     * and then we do that calc again on the next wake. Now that we have the accum drift at two points in time, we can solve for the
-     * incremental drift between the last wakeup and this one and use that as a factor in our calc so that we can get the timestamp
-     * closer to what the raw reading was.
+     * would be the best thing, but we don't have that. The solution is to read CLOCK_MONOTONIC_RAW and CLOCK_MONOTONIC every time the
+     * thread wakes up. The difference (raw minus ntp) is everything NTP has adjusted since boot, with the sign flipped. Adding it to the
+     * event's timestamp takes those adjustments back out. Subtracting two adjusted timestamps then gives the raw time between two edges.
      */
-    // Carried from one wake to the next, to see how fast NTP is moving delta_ns (raw minus ntp).
-    long int prev_delta_ns = 0;  // 0 = no previous wake yet
-    long int prev_ntp_now_sec = 0;
-    long int prev_ntp_now_ns = 0;
-
-
+    PowerLogFile powerLogFile{0, 0, 0};
     while (io_error == 0 && !stop_requested) {
         // Start a new recording file: on the first pass, then every hour on the hour.
         timespec monotonic_now{};
         clock_gettime(CLOCK_MONOTONIC, &monotonic_now);
 
         // Sleep until the pin changes, or for one second.
-        const int ready = poll(&gpio_watch, 1, 1000); //returns 0 for no event (1s expired) and 1 for a new event
-        if (ready < 0) {
+        const int hasEvent = poll(&gpio_watch, 1, 1000); //returns 0 for no event (1s expired) and 1 for a new event
+        if (hasEvent < 0) {
             // Interrupted by a signal: go back
             if (errno == EINTR) continue;
             io_error = errno;  // saved first: perror() may change errno
@@ -181,32 +189,35 @@ int main(int argc, char** argv) {
         // CLOCK_MONOTONIC is the NTP corrected clock and CLOCK_MONOTONIC_RAW is the uncorrected clock. Both count upwards starting at boot
         timespec raw_now;
         clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-        long int raw_now_sec = raw_now.tv_sec;
-        long int raw_now_ns = raw_now.tv_nsec;
+        int64_t raw_now_sec = raw_now.tv_sec;
+        int64_t raw_now_ns = raw_now.tv_nsec;
         timespec ntp_now;
         clock_gettime(CLOCK_MONOTONIC, &ntp_now);
-        long int ntp_now_sec = ntp_now.tv_sec;
-        long int ntp_now_ns = ntp_now.tv_nsec;
+        int64_t ntp_now_sec = ntp_now.tv_sec;
+        int64_t ntp_now_ns = ntp_now.tv_nsec;
         // CLOCK_REALTIME is the system clock that counts up from 1970, not boot
         timespec wall_clock;
         clock_gettime(CLOCK_REALTIME, &wall_clock);
-        long int wall_clock_s = wall_clock.tv_sec;
-        long int wall_clock_ns = wall_clock.tv_nsec;
+        int64_t wall_clock_s = wall_clock.tv_sec;
+        int64_t wall_clock_ns = wall_clock.tv_nsec;
 
-        long int delta_sec = raw_now_sec - ntp_now_sec;
-        long int delta_ns = delta_sec * ratio + (raw_now_ns - ntp_now_ns); //returns a nominal drift value for the entirety of the computer's uptime
-        long int incremental_change = prev_delta_ns - delta_ns; //compares that large nominal value to the prev thread's wakeup to get an incremental drift value
-        if (prev_delta_ns == 0) {
-            incremental_change = 0;  // first wake: nothing to compare with
+        int64_t delta_sec = raw_now_sec - ntp_now_sec;
+
+        int64_t raw_vs_ntp_delta = (raw_now_sec * ratio + raw_now_ns) - (ntp_now_sec  * ratio + ntp_now_ns); //returns a nominal drift value for the entirety of the computer's uptime in nanoseconds
+
+        //figure out if its time to start a new file
+        if (powerLogFile.index >= RECORD_COUNT) {
+            powerLogFile.start_timestamp = wall_clock_s;
+            powerLogFile.index = 0;
         }
-
-        uint64_t newest_record_ns = 0;
-        if (ready == 0 && last_event_number == 0) {
+        if (hasEvent == 0 && last_event_number == 0) {
             // No edge yet, so there is no level to record.
-        } else if (ready == 0) {
+        } else if (hasEvent == 0) {
             // Quiet for a second: record that the level has not changed.
-            newest_record_ns = raw_now_sec * ratio + raw_now_ns;
-            //todo: write state to disk
+            powerLogFile.records[powerLogFile.index].record_timestamp_ntp = wall_clock_s;
+            powerLogFile.records[powerLogFile.index].event_type = 0;
+            powerLogFile.records[powerLogFile.index].record_timestamp_adj = wall_clock_s; //idk what to put here honestly
+            powerLogFile.index++;
         } else {
             gpio_v2_line_event events[64];//an array of events to consume multiple if they exist in the kernel's que
             const ssize_t bytes_read = read(gpio_line_file_descriptor, events, sizeof(events)); //consumes the que
@@ -221,8 +232,6 @@ int main(int argc, char** argv) {
             }
 
             const size_t event_count = bytes_read / sizeof(events[0]);
-            // Time since the previous wake: the period incremental_change built up over.
-            long int current_ntp_time_minus_prev_ntp_wake_time = (ntp_now_sec - prev_ntp_now_sec) * ratio + (ntp_now_ns - prev_ntp_now_ns);
             if (io_error == 0) {
                 for (size_t i = 0; i < event_count; ++i) {
                     if (events[i].line_seqno > last_event_number + 1) {
@@ -230,21 +239,23 @@ int main(int argc, char** argv) {
                     }
                     //events for GPIO line 17 are tracked by an incremented integer "line sequence number"
                     last_event_number = events[i].line_seqno; //refers to the GPIO line 17 that we requested. Technically we could have requested multiple lines.
-                    current_level = events[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE; //0 or 1
                     // The kernel stamps each edge on CLOCK_MONOTONIC (the ntp clock).
-                    // since_now_ns is negative: the edge happened before the clocks were read.
-                    long int timestamp_minus_current_ntp_time = events[i].timestamp_ns - (ntp_now_sec * ratio + ntp_now_ns);
-                    // The part of incremental_change that falls between the edge and now. Multiply before
-                    // dividing, because in integers incremental_change / ntp_elapsed_ns alone would be 0.
-                    long int correction_ns = incremental_change * timestamp_minus_current_ntp_time / current_ntp_time_minus_prev_ntp_wake_time;
-                    newest_record_ns = events[i].timestamp_ns + delta_ns - correction_ns;
+                    // raw_vs_ntp_delta takes NTP's adjustments since boot back out, leaving the raw clock's time of the edge.
+
+                    powerLogFile.records[powerLogFile.index].record_timestamp_ntp = events[i].timestamp_ns;
+                    powerLogFile.records[powerLogFile.index].event_type = events[i].id;
+                    powerLogFile.records[powerLogFile.index].record_timestamp_adj = events[i].timestamp_ns + raw_vs_ntp_delta;
+                    powerLogFile.index++;
+                    //figure out if it's time to write to disk
+                    if (powerLogFile.index >= RECORD_COUNT) {
+                        //todo: write to disk
+                    }
                 }
             }
         }
 
-        prev_delta_ns = delta_ns;
-        prev_ntp_now_sec = ntp_now_sec;
-        prev_ntp_now_ns = ntp_now_ns;
+
+
 
     }
 
