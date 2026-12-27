@@ -13,6 +13,10 @@ add_executable(logger logger.cpp)
 target_include_directories(logger PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(logger PRIVATE -Wall -Wextra)
 
+# Prints CLOCK_MONOTONIC_RAW next to CLOCK_MONOTONIC.
+add_executable(clock_test clock_test.cpp)
+target_compile_options(clock_test PRIVATE -Wall -Wextra)
+
 # macOS has no <linux/gpio.h>. Point the compiler, and so the IDE, at a copy of the Pi's headers.
 if(APPLE)
     target_compile_options(logger PRIVATE
