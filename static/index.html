@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04050a">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="GRID-TAP">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<title>PWRLOG // GRID TAP</title>
+<link rel="stylesheet" href="/static/theme.css">
+<style>
+  .hero {
+    position: relative; overflow: hidden; min-height: 380px;
+    display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: center; gap: 24px;
+    padding: 36px 36px 32px;
+  }
+  @media (max-width: 980px) { .hero { grid-template-columns: minmax(0, 1fr); } }
+  .hero > * { min-width: 0; }
+  .kicker { color: var(--magenta); font-size: 11px; letter-spacing: 0.4em; font-weight: 700; }
+  .kicker::before { content: "▲ "; }
+  .big {
+    font-size: clamp(54px, 8vw, 112px); font-weight: 900; line-height: 0.9; margin: 14px 0 18px;
+    letter-spacing: 0.04em;
+  }
+  .big .glitch { font-size: inherit; letter-spacing: inherit; font-weight: inherit; }
+  .big .l2 { display: block; color: transparent; -webkit-text-stroke: 1px var(--cyan); text-shadow: none; filter: drop-shadow(0 0 10px rgba(0, 240, 255, 0.5)); }
+  .tagline { color: var(--text); font-size: 15px; line-height: 1.6; max-width: 52ch; opacity: 0.85; }
+  .tagline em { color: var(--cyan); font-style: normal; }
+  .ctas { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 28px; }
+  .term { margin-top: 22px; color: var(--dim); font-size: 12px; min-height: 1.4em; }
+  .term .p { color: var(--green); }
+  .term .cur { color: var(--cyan); animation: pulse 1s infinite steps(1); }
+
+  .wave-wrap { position: relative; height: 260px; }
+  #wave { width: 100%; height: 100%; display: block; }
+  .wave-label { position: absolute; top: 0; right: 0; font-size: 10px; letter-spacing: 0.25em; color: var(--dim); }
+
+  .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
+  @media (max-width: 980px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .cards { grid-template-columns: minmax(0, 1fr); } }
+  .card .k { color: var(--dim); font-size: 10px; letter-spacing: 0.25em; }
+  .card .v { font-size: 26px; font-weight: 800; margin-top: 10px; color: #fff; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .s { color: var(--dim); font-size: 11px; margin-top: 6px; letter-spacing: 0.06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .v.ok { color: var(--green); text-shadow: 0 0 12px rgba(57, 255, 136, 0.6); }
+  .card .v.bad { color: var(--red); text-shadow: 0 0 12px rgba(255, 51, 85, 0.6); }
+  .card .meter { height: 4px; background: var(--faint); margin-top: 12px; position: relative; overflow: hidden; }
+  .card .meter i { position: absolute; inset: 0 auto 0 0; background: linear-gradient(90deg, var(--cyan), var(--magenta)); box-shadow: 0 0 10px var(--cyan); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th { text-align: left; color: var(--dim); font-weight: 600; font-size: 10px; letter-spacing: 0.22em; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 10px; border-bottom: 1px solid rgba(0, 240, 255, 0.06); white-space: nowrap; }
+  tr:hover td { background: rgba(0, 240, 255, 0.04); }
+  td.num, th.num { text-align: right; }
+  td .rec { color: var(--red); font-size: 10px; letter-spacing: 0.2em; font-weight: 700; margin-left: 10px; text-shadow: 0 0 8px var(--red); }
+  td .rec::before { content: "● "; animation: pulse 1.2s infinite; }
+  td a.dl { color: var(--cyan); text-decoration: none; letter-spacing: 0.15em; font-size: 11px; font-weight: 700; }
+  td a.dl:hover { text-shadow: 0 0 8px var(--cyan); }
+  .tbl-wrap { max-height: 420px; overflow: auto; }
+  .empty { color: var(--dim); padding: 24px 10px; text-align: center; letter-spacing: 0.2em; }
+
+  @media (max-width: 720px) {
+    .hero { padding: 22px 16px 18px; min-height: 0; gap: 8px; }
+    .big { font-size: clamp(56px, 20vw, 88px); margin: 10px 0 14px; }
+    .tagline { font-size: 13px; }
+    .ctas .btn { flex: 1 1 100%; justify-content: center; padding: 15px 18px; }
+    .term { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .wave-wrap { height: 150px; }
+    .cards { gap: 12px; margin-top: 12px; }
+    .card .v { font-size: 20px; }
+    /* Table: keep the useful columns, scroll sideways for the rest */
+    .tbl-wrap { max-height: none; -webkit-overflow-scrolling: touch; }
+    th:nth-child(2), td:nth-child(2), th:nth-child(4), td:nth-child(4) { display: none; }
+    table { table-layout: fixed; }
+    th:nth-child(1) { width: 46%; } th:nth-child(3) { width: 22%; } th:nth-child(5) { width: 17%; } th:nth-child(6) { width: 15%; }
+    td, th { padding: 12px 6px; }
+    td { white-space: normal; overflow-wrap: anywhere; }
+    td .rec { display: block; margin: 4px 0 0; }
+    td a.dl { display: inline-block; padding: 6px 0 6px 10px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <a class="logo" href="/" style="text-decoration:none">
+      <span class="glitch" data-text="PWRLOG//GRID-TAP">PWRLOG//GRID-TAP</span>
+    </a>
+    <nav class="main">
+      <a href="/" class="active">HOME</a>
+      <a href="/live">LIVE<span class="live-dot"></span></a>
+      <a href="/history">HISTORY</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="hdr-item"><span class="k">NODE</span><span class="v" id="node">—</span></div>
+    <div class="hdr-item"><span class="k">LOCAL</span><span class="v" id="clock">--:--:--</span></div>
+    <div class="pill s-wait" id="pill"><span class="dot"></span><span id="pillText">PROBING</span></div>
+  </header>
+
+  <section class="panel hero">
+    <div>
+      <div class="kicker">MAINS SIGNAL INTERCEPT</div>
+      <h1 class="big">
+        <span class="glitch" data-text="GRID">GRID</span>
+        <span class="l2">TAP_</span>
+      </h1>
+      <p class="tagline">
+        A zero-cross detector on <em>GPIO17</em> with every edge timestamped by the kernel for a realtime-priority logger.
+        Every cycle of the wall socket, captured to disk and replayed about five minutes later over a raw socket.
+      </p>
+      <div class="ctas">
+        <a class="btn" href="/live">ENTER LIVE FEED <span>→</span></a>
+        <a class="btn ghost" href="/api/recordings">RAW API</a>
+      </div>
+      <div class="term"><span class="p">steve@pikachu:~$</span> <span id="termText"></span><span class="cur">█</span></div>
+    </div>
+    <div class="wave-wrap">
+      <span class="wave-label" id="waveLabel">CARRIER · PROBING</span>
+      <canvas id="wave"></canvas>
+    </div>
+  </section>
+
+  <div class="cards">
+    <section class="panel card">
+      <div class="k">LOGGER</div>
+      <div class="v" id="cLogger">—</div>
+      <div class="s" id="cLoggerSub">waiting for telemetry</div>
+    </section>
+    <section class="panel mag card">
+      <div class="k">LATEST RECORDING</div>
+      <div class="v" id="cStream">—</div>
+      <div class="s" id="cStreamSub">—</div>
+    </section>
+    <section class="panel card">
+      <div class="k">ARCHIVE</div>
+      <div class="v" id="cArchive">—</div>
+      <div class="s" id="cArchiveSub">—</div>
+    </section>
+    <section class="panel mag card">
+      <div class="k">STORAGE</div>
+      <div class="v" id="cDisk">—</div>
+      <div class="s" id="cDiskSub">—</div>
+      <div class="meter"><i id="cDiskBar" style="width:0"></i></div>
+    </section>
+  </div>
+
+  <section class="panel" style="margin-top:16px">
+    <div class="ph"><span class="t">RECORDINGS</span><span class="m" id="tblMeta">REFRESH 5 S</span></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>FILE</th><th>STARTED</th><th class="num">DURATION</th><th class="num">RECORDS</th><th class="num">SIZE</th><th class="num"></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="6" class="empty">SCANNING…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span>WEB <b id="fWeb">—</b></span>
+    <span>FEED <b id="fFeed">—</b></span>
+    <span>FORMAT <b>GZIP · 24 B / EDGE</b></span>
+  </footer>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const FILES_PER_DAY = 270;   // one file every 5 min 20 s
+let alive = null;
+
+function fmtBytes(n) {
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+function fmtDur(s) {
+  s = Math.floor(s);
+  const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
+  const hms = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  return d ? `${d}d ${hms}` : hms;
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+// ---------- terminal typer ----------
+const lines = [
+  "systemctl is-active power-logger",
+  "cat /proc/$(pidof logger)/sched | grep policy  # SCHED_FIFO",
+  "ws://pikachu:8765 → streaming",
+  "zcat recordings/*.powerlog | xxd",
+];
+let li = 0, ci = 0;
+function typeTick() {
+  const line = lines[li];
+  $("termText").textContent = line.slice(0, ci);
+  if (ci < line.length) { ci++; setTimeout(typeTick, 35 + Math.random() * 50); }
+  else { setTimeout(() => { ci = 0; li = (li + 1) % lines.length; typeTick(); }, 2400); }
+}
+
+// ---------- status ----------
+async function refresh() {
+  try {
+    const [h, r] = await Promise.all([
+      fetch("/api/health").then(x => x.json()),
+      fetch("/api/recordings?limit=100").then(x => x.json()),
+    ]);
+    const age = h.newest_write_age_s;
+    alive = h.logger_active || (age !== null && age < 400);   // one file every 320 s
+
+    const pill = $("pill");
+    pill.className = `pill ${alive ? "s-up" : "s-down"}`;
+    $("pillText").textContent = alive ? "LOGGER ONLINE" : "LOGGER OFFLINE";
+    $("waveLabel").textContent = alive ? "CARRIER · LOCKED" : "CARRIER · FLATLINE";
+
+    const cl = $("cLogger");
+    cl.textContent = alive ? "ONLINE" : "OFFLINE";
+    cl.className = `v ${alive ? "ok" : "bad"}`;
+    $("cLoggerSub").textContent = age === null ? "no recordings yet" : `last file ${fmtDur(age)} ago`;
+
+    const recs = r.recordings || [];
+    const newest = recs.find(x => x.name === h.newest_recording);
+    $("cStream").textContent = newest ? newest.name.replace(/\.powerlog$/, "") : "—";
+    $("cStreamSub").textContent = newest && newest.valid
+      ? `${fmtDur(newest.duration_s)} long · ${newest.record_count.toLocaleString()} records` : "—";
+
+    $("cArchive").textContent = `${h.recording_count} FILE${h.recording_count === 1 ? "" : "S"}`;
+    $("cArchiveSub").textContent = `${fmtBytes(h.recordings_bytes)} captured`;
+
+    const used = 1 - h.disk_free_bytes / h.disk_total_bytes;
+    $("cDisk").textContent = `${fmtBytes(h.disk_free_bytes)} FREE`;
+    const perDay = h.recording_count ? h.recordings_bytes / h.recording_count * FILES_PER_DAY : 1e8;
+    $("cDiskSub").textContent = `≈ ${Math.floor(h.disk_free_bytes / perDay).toLocaleString()} days of logging left`;
+    $("cDiskBar").style.width = `${(used * 100).toFixed(1)}%`;
+
+    $("rows").innerHTML = recs.length ? recs.map(x => {
+      const latest = x.name === h.newest_recording;
+      const started = x.valid ? new Date(x.start_realtime_ns / 1e6).toLocaleString([], { hour12: false }) : "—";
+      return `<tr>
+        <td>${esc(x.name)}${latest ? '<span class="rec">LATEST</span>' : ""}</td>
+        <td>${esc(started)}</td>
+        <td class="num">${x.valid ? fmtDur(x.duration_s) : "—"}</td>
+        <td class="num">${x.valid ? x.record_count.toLocaleString() : "—"}</td>
+        <td class="num">${fmtBytes(x.size_bytes)}</td>
+        <td class="num"><a class="dl" href="/api/recordings/${encodeURIComponent(x.name)}">↓ PULL</a></td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="6" class="empty">NO RECORDINGS</td></tr>`;
+    $("tblMeta").textContent = `NEWEST ${recs.length} OF ${h.recording_count} · REFRESH 5 S`;
+  } catch (e) {
+    alive = false;
+    $("pill").className = "pill s-down";
+    $("pillText").textContent = "API UNREACHABLE";
+  }
+}
+
+// ---------- decorative carrier wave (flatlines when the logger is offline) ----------
+const cv = $("wave"), ctx = cv.getContext("2d");
+let amp = 0;
+function drawWave(now) {
+  const dpr = window.devicePixelRatio || 1, r = cv.getBoundingClientRect();
+  if (cv.width !== Math.round(r.width * dpr)) { cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const w = r.width, h = r.height, mid = h / 2;
+  ctx.clearRect(0, 0, w, h);
+
+  // perspective floor grid
+  ctx.strokeStyle = "rgba(255,43,214,0.12)"; ctx.lineWidth = 1;
+  const off = (now / 40) % 24;
+  for (let y = mid + 20 + off; y < h; y += 24) { const k = (y - mid) / (h - mid); ctx.globalAlpha = k; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+  ctx.globalAlpha = 1;
+  for (let i = -10; i <= 10; i++) { ctx.beginPath(); ctx.moveTo(w / 2 + i * 14, mid + 20); ctx.lineTo(w / 2 + i * 90, h); ctx.stroke(); }
+
+  amp += ((alive ? 1 : 0) - amp) * 0.05;
+  const period = 120, shift = (now / 8) % period, A = 62 * amp;
+  const layers = [[COLS.magenta, 0.35, 10, 6], [COLS.cyan, 1, 2, 0]];
+  for (const [col, alpha, lw, dy] of layers) {
+    ctx.save();
+    ctx.strokeStyle = col; ctx.globalAlpha = alpha; ctx.lineWidth = lw === 10 ? 1.5 : 2.5;
+    ctx.shadowColor = col; ctx.shadowBlur = lw === 10 ? 4 : 18;
+    ctx.beginPath();
+    let prevY = null;
+    for (let x = 0; x <= w; x += 2) {
+      const phase = ((x + shift + dy * 3) % period) / period;
+      const y = mid - 20 + dy + (phase < 0.5 ? -A : A);
+      if (prevY === null) ctx.moveTo(x, y); else { if (y !== prevY) ctx.lineTo(x, prevY); ctx.lineTo(x, y); }
+      prevY = y;
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+  requestAnimationFrame(drawWave);
+}
+const cssVar = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const COLS = { cyan: cssVar("--cyan"), magenta: cssVar("--magenta") };
+
+// ---------- boot ----------
+$("node").textContent = location.hostname.toUpperCase();
+$("fWeb").textContent = `${location.host}`;
+$("fFeed").textContent = `ws://${location.hostname.includes(":") && !location.hostname.startsWith("[") ? `[${location.hostname}]` : location.hostname}:8765`;
+setInterval(() => { $("clock").textContent = new Date().toTimeString().slice(0, 8); }, 1000);
+typeTick();
+refresh();
+setInterval(refresh, 5000);
+requestAnimationFrame(drawWave);
+</script>
+</body>
+</html>
