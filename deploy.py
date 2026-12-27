@@ -6,7 +6,7 @@
                                            (restarting it starts a new recording file)
 
 Steps:
-  1. Build the logger with CMake and compile-check the Python files, as the
+  1. Build the logger and clock_test with CMake and compile-check the Python files, as the
      project's owner. If anything fails here, nothing is restarted.
   2. Install the systemd units (logger, web app, live feed) and enable them at boot.
   3. Install the cron job (history summaries + cleanup every 15 min).
@@ -95,6 +95,7 @@ def build(user):
         run(["cmake", "-S", str(PROJECT), "-B", str(build_dir)], as_user=user, capture=True)
     run(["cmake", "--build", str(build_dir)], as_user=user, capture=True)
     ok(f"logger built: {build_dir / 'logger'}")
+    ok(f"clock_test built: {build_dir / 'clock_test'}")
 
     for name in PY_FILES:
         try:

@@ -16,7 +16,8 @@
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
-
+#include <zlib.h>
+#include <zlib.h>
 constexpr int64_t ratio = 1'000'000'000; //(ratio) 1 second = 1,000,000,000 nanoseconds
 
 // Set by the signal handler, read by the main loop.
@@ -27,10 +28,11 @@ void request_stop(int) {
 }
 
 
-//ts = CLOCK_REALTIME, returns MM-DD-YYYY_HH-MM
-std::string clock_to_date(timespec ts) {
+//_wall_clock_s = whole seconds since 1970 (CLOCK_REALTIME's tv_sec), returns MM-DD-YYYY_HH-MM
+std::string clock_to_date(int64_t _wall_clock_s) {
+    const time_t seconds = _wall_clock_s; // gmtime_r takes a pointer to a time_t, not to an int64_t
     tm utc{};
-    gmtime_r(&ts.tv_sec, &utc); // fills in utc's year, month, day, hour and minute (UTC)
+    gmtime_r(&seconds, &utc); // fills in utc's year, month, day, hour and minute (UTC)
 
     char text[64];
     snprintf(text, sizeof(text), "%02d-%02d-%04d_%02d-%02d",
@@ -40,6 +42,33 @@ std::string clock_to_date(timespec ts) {
              utc.tm_hour,
              utc.tm_min);
     return text; // copies text into a new std::string
+}
+
+int write_to_disk(std::string _working_dir, PowerLogFile* _powerLogFile, int64_t _wall_clock_s) {
+    _working_dir += "/" + clock_to_date(_wall_clock_s) + ".powerlog";
+    _powerLogFile->file_creation_timestamp = _wall_clock_s;
+
+    //compress and write to disk
+    // gzopen/gzwrite/gzclose are zlib's versions of open/write/close. They use a gzFile instead of a file descriptor.
+    // "wb6": w = write (creates the file, or empties an existing one), b = binary, 6 = compression level (1 fastest, 9 smallest)
+    gzFile gz_file = gzopen(_working_dir.c_str(), "wb6");
+    if (gz_file == nullptr) {
+        perror(_working_dir.c_str());
+        _powerLogFile->index = 0; // even on failure: main's for loop may still have events to store
+        return EIO;
+    }
+    // Compresses the struct's bytes and writes them to the file. The struct in memory is not changed.
+    // Returns how many uncompressed bytes it took: sizeof(PowerLogFile) if it worked, 0 on error
+    int bytes_taken = gzwrite(gz_file, _powerLogFile, sizeof(PowerLogFile));
+    // zlib holds some compressed bytes back until gzclose, so a full disk may only show up here
+    int ec = gzclose(gz_file); // Z_OK (0) = everything was written
+    _powerLogFile->index = 0; // needed: the next record goes back to records[0], not past the end of the array
+    if (bytes_taken != static_cast<int>(sizeof(PowerLogFile)) || ec != Z_OK) {
+        std::cerr << "failed to write " << _working_dir << std::endl;
+        return EIO;
+    }
+    std::cout << bytes_taken/1024 << "KiB compressed into " << _working_dir << std::endl;
+    return 0;
 }
 
 
@@ -189,35 +218,33 @@ int main(int argc, char** argv) {
         // CLOCK_MONOTONIC is the NTP corrected clock and CLOCK_MONOTONIC_RAW is the uncorrected clock. Both count upwards starting at boot
         timespec raw_now;
         clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-        int64_t raw_now_sec = raw_now.tv_sec;
-        int64_t raw_now_ns = raw_now.tv_nsec;
+        const int64_t raw_now_sec = raw_now.tv_sec;
+        const int64_t raw_now_ns = raw_now.tv_nsec;
         timespec ntp_now;
         clock_gettime(CLOCK_MONOTONIC, &ntp_now);
-        int64_t ntp_now_sec = ntp_now.tv_sec;
-        int64_t ntp_now_ns = ntp_now.tv_nsec;
+        const int64_t ntp_now_sec = ntp_now.tv_sec;
+        const int64_t ntp_now_ns = ntp_now.tv_nsec;
         // CLOCK_REALTIME is the system clock that counts up from 1970, not boot
         timespec wall_clock;
         clock_gettime(CLOCK_REALTIME, &wall_clock);
-        int64_t wall_clock_s = wall_clock.tv_sec;
-        int64_t wall_clock_ns = wall_clock.tv_nsec;
-
-        int64_t delta_sec = raw_now_sec - ntp_now_sec;
-
-        int64_t raw_vs_ntp_delta = (raw_now_sec * ratio + raw_now_ns) - (ntp_now_sec  * ratio + ntp_now_ns); //returns a nominal drift value for the entirety of the computer's uptime in nanoseconds
+        const int64_t wall_clock_s = wall_clock.tv_sec;
+        const int64_t wall_clock_ns = wall_clock.tv_nsec;
+        const int64_t raw_vs_ntp_delta = (raw_now_sec * ratio + raw_now_ns) - (ntp_now_sec  * ratio + ntp_now_ns); //returns a nominal drift value for the entirety of the computer's uptime in nanoseconds
+        // Adding this to a CLOCK_MONOTONIC time (counts from boot) gives nanoseconds since 1970.
+        const int64_t wall_vs_ntp_delta = (wall_clock_s * ratio + wall_clock_ns) - (ntp_now_sec * ratio + ntp_now_ns);
 
         //figure out if its time to start a new file
-        if (powerLogFile.index >= RECORD_COUNT) {
-            powerLogFile.start_timestamp = wall_clock_s;
-            powerLogFile.index = 0;
-        }
         if (hasEvent == 0 && last_event_number == 0) {
             // No edge yet, so there is no level to record.
         } else if (hasEvent == 0) {
             // Quiet for a second: record that the level has not changed.
-            powerLogFile.records[powerLogFile.index].record_timestamp_ntp = wall_clock_s;
+            powerLogFile.records[powerLogFile.index].record_timestamp_ntp = wall_clock_s * ratio + wall_clock_ns;
             powerLogFile.records[powerLogFile.index].event_type = 0;
-            powerLogFile.records[powerLogFile.index].record_timestamp_adj = wall_clock_s; //idk what to put here honestly
+            powerLogFile.records[powerLogFile.index].record_timestamp_adj = raw_now_sec * ratio + raw_now_ns; //no edge to timestamp, so the raw clock's time right now
             powerLogFile.index++;
+            if (powerLogFile.index >= RECORD_COUNT) {
+                io_error = write_to_disk(output_directory, &powerLogFile, wall_clock_s);
+            }
         } else {
             gpio_v2_line_event events[64];//an array of events to consume multiple if they exist in the kernel's que
             const ssize_t bytes_read = read(gpio_line_file_descriptor, events, sizeof(events)); //consumes the que
@@ -242,27 +269,22 @@ int main(int argc, char** argv) {
                     // The kernel stamps each edge on CLOCK_MONOTONIC (the ntp clock).
                     // raw_vs_ntp_delta takes NTP's adjustments since boot back out, leaving the raw clock's time of the edge.
 
-                    powerLogFile.records[powerLogFile.index].record_timestamp_ntp = events[i].timestamp_ns;
+                    powerLogFile.records[powerLogFile.index].record_timestamp_ntp = events[i].timestamp_ns + wall_vs_ntp_delta;
                     powerLogFile.records[powerLogFile.index].event_type = events[i].id;
                     powerLogFile.records[powerLogFile.index].record_timestamp_adj = events[i].timestamp_ns + raw_vs_ntp_delta;
                     powerLogFile.index++;
                     //figure out if it's time to write to disk
                     if (powerLogFile.index >= RECORD_COUNT) {
-                        //todo: write to disk
+                        io_error = write_to_disk(output_directory, &powerLogFile,  wall_clock_s);
                     }
                 }
             }
         }
-
-
-
-
     }
 
-    // -----------------------------------------------------------------------
-    // Shutdown
-    // -----------------------------------------------------------------------
     close(gpio_line_file_descriptor);
-    if (io_error != 0) fprintf(stderr, "logging stopped because of an error\n");
+    if (io_error != 0) {
+        fprintf(stderr, "logging stopped because of an error\n");
+    }
     return io_error;
 }

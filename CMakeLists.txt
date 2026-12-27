@@ -12,6 +12,9 @@ endif()
 add_executable(logger logger.cpp)
 target_include_directories(logger PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(logger PRIVATE -Wall -Wextra)
+# zlib: gzopen, gzwrite and gzclose
+find_package(ZLIB REQUIRED)
+target_link_libraries(logger PRIVATE ZLIB::ZLIB)
 
 # Prints CLOCK_MONOTONIC_RAW next to CLOCK_MONOTONIC.
 add_executable(clock_test clock_test.cpp)
