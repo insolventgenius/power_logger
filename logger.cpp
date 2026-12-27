@@ -1,25 +1,4 @@
-/*
- * Timing explained
- * The system clock uses NTP: Network Time Protocol which nudges the system clock periodically to sync with network time globally.
- * If we use the systime, one of those nudges may make a zero cross look earlier/later than it actually was. So we need to use the
- * pi's internal clock which is based on a little quartz stone that vibrates at some rhythm. It's not perfect, it drifts ~1s a day but its
- * not going to drift much between gpio events. The gpio event does in fact come with a timestamp so we don't have to track that ourselves,
- * nor would we want to because our methodology here involves sleeping in poll() until the kernel has a GPIO event for us,
- * and we wouldn't want the time the thread took to wake to be in our measurement. The issue with the timestamp that the gpio header
- * reports is that it's the corrected NTP systime: __aligned_u64 timestamp_ns;
- * via gpio.h:
-    struct gpio_v2_line_event {
-	__aligned_u64 timestamp_ns;
-	__u32 id;
-	__u32 offset;
-	__u32 seqno;
-	__u32 line_seqno;
-	__u32 padding[6];
-};
- * So my idea to correct for this is to have a second sleepless thread running in the background that compares the NTP corrected time CLOCK_MONOTONIC
- * to CLOCK_MONOTONIC_RAW and then map one to the other. When I get the interrupt from the OS, we can use the CLOCK_MONOTONIC timestamp (timestamp_ns) as
- * the key for a CLOCK_MONOTONIC_RAW value which we can use to measure the time between zero cross signals.
- */
+
 #include "log_format.h"
 
 #include <errno.h>
@@ -38,7 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
-constexpr uint64_t ratio = 1'000'000'000; //(ratio) 1 second = 1,000,000,000 nanoseconds
+constexpr int64_t ratio = 1'000'000'000; //(ratio) 1 second = 1,000,000,000 nanoseconds
 
 // Set by the signal handler, read by the main loop.
 volatile sig_atomic_t stop_requested = 0;
@@ -70,8 +49,16 @@ int main(int argc, char** argv) {
       [4] → your recording file
 
         none of this is synchronized across processes so 3 in this process might have a different
-        file object. Here file doesn't necessarily mean something on disk, though it could, it just means
-        any struct you can do I/O on that's exposed by the kernel: GPIO pins, keyboards, actual disk files, etc.*/
+        file object in another process. Here, file doesn't necessarily mean something on disk, though it could,
+        it just means any struct you can do I/O on that's exposed by the kernel: GPIO pins, keyboards,
+        actual disk files, etc.
+
+        First, we get the fd of the gpio controller. Arg 1 of open() is a real path, but it is not a file
+        with data stored on disk. /dev/gpiochip0 is a "character device" node: a filesystem entry holding two
+        numbers (major, minor) that tell the kernel which driver and which device it stands for. open() on it
+        connects our fd to the GPIO driver, and we then talk to the driver with ioctl() on that fd.
+    */
+
     const int gpio_chip_fd = open("/dev/gpiochip0", O_RDONLY | O_CLOEXEC);
     if (gpio_chip_fd < 0) {
         perror("/dev/gpiochip0");
@@ -80,13 +67,11 @@ int main(int argc, char** argv) {
 
     // Ask for line 17 as a pulled-down input, with an event on both edges.
     /*This declares a variable of the struct type gpio_v2_line_request (from linux/gpio.h). The {} sets every
-     field to 0. It's a form we fill out: we write the fields we care about, then hand its address to the kernel.
-     The kernel reads our fields and writes its answer into one more field of the same struct: .fd*/
+     field to 0. */
     gpio_v2_line_request gpio_line_request{};
 
     /*offsets is an array with 64 slots, one per line we want. A "line" is one GPIO pin, and its "offset" is its
-     number on this chip. We only fill slot 0. That slot number (not 17) is the bit number used later in
-     initial_values.mask and initial_values.bits*/
+     number on this chip. We only fill slot 0.*/
     gpio_line_request.offsets[0] = 17;  // BCM GPIO17 trace runs to header pin 11
     gpio_line_request.num_lines = 1; //how many slots of offsets[] the kernel should read
 
@@ -118,43 +103,15 @@ int main(int argc, char** argv) {
         perror("requesting GPIO line");
         return 1;
     }
-    // The line has its own fd (gpio_line_request.fd), so the chip fd is no longer needed.
+    // The gpio line 17 has its own fd (gpio_line_request.fd), so we can free the controller now that we have an fd for the line
     close(gpio_chip_fd);
     const int gpio_line_file_descriptor = gpio_line_request.fd;
 
     // We're going to wait for interrupts for rising/falling edges from the OS instead of polling the pin.
-    // This next section gets the level before the first edge.
-    gpio_v2_line_values initial_values{};
-    initial_values.mask = 1; //masks for the first (only) GPIO line we requested above
+    // Nothing is recorded until the first edge arrives, so the level is always one an event reported.
+    uint8_t current_level = 0;  // set by each edge event
 
-    // ioctl (io control) is a wrapper for all io in linux. So this check would exist if you where trying to
-    // set up access to any file descriptor. It returns a negative number on fail (ex. its busy)
-    //ioctl() operates on file descriptors based on the macro's value in the 2nd argument
-    //the 2nd argument determines what the 3rd argument's type is. (uses [...] for argument 3) Because it's a wrapper
-    //around any interface, argument 3 isn't known and totally depends on arguments 1 & 2. This is to make it easier
-    //for people writing device drivers to have a generic interface for us to use.
-    //GPIO_V2_LINE_GET_VALUES_IOCTL copies the pin's current state into initial_values address
-    if (ioctl(gpio_line_file_descriptor, GPIO_V2_LINE_GET_VALUES_IOCTL, &initial_values) < 0) {
-        perror("reading GPIO line"); //perror prints the actual error after the message we pass it
-        return 1;
-    }
-    /*& [bitwise operator] compares two numbers bit by bit and keeps only the bits that are 1 in both.
-     *The number 1 has only bit 0 (far right) set, so everything else is discarded:
-
-        bits = 5     0101          bits = 4     0100
-           1         0001             1         0001
-        bits & 1     0001  → 1     bits & 1     0000  → 0
-
-        initial_values.bits is a __u64 which is the kernel's uint64_t equivalent & they are both 8 byte
-        ints so we can do bitwise operations on them safely.*/
-    uint8_t current_level = initial_values.bits & 1; //set to either 1 or 0 depending on the kernel's response
-
-    //todo: i will change all of this. I hate it
-    FILE* current_file = nullptr;  // opened on the first pass of the loop
-    uint64_t next_rotation_deadline_ns = 0;  // 0 = due immediately
-    uint64_t last_flush_sample_clock_ns = 0;
-    bool no_io_errors = true;  // set false on any I/O failure; stops the loop
-
+    int io_error = 0;  // 0 = good, otherwise the errno value of the I/O failure; stops the loop
 
     // this gpio_watch object is what the kernel sets to tell us something has changed.
     // "polling" is misleading here. POLLIN is a macro who's value is = 1 which means there is something interesting
@@ -171,162 +128,127 @@ int main(int argc, char** argv) {
 
     // On Ctrl+C (SIGINT) or SIGTERM, leave the loop so the recording is flushed and closed.
     // sa_flags stays 0 (no SA_RESTART), so a signal also cuts a sleeping poll() short.
-    struct sigaction stop_action{};
+    struct sigaction stop_action{}; //struct keyword here bc it clashes with a fn name in linux
     stop_action.sa_handler = request_stop;
     sigaction(SIGINT, &stop_action, nullptr);
     sigaction(SIGTERM, &stop_action, nullptr);
 
-    // delta is CLOCK_MONOTONIC_RAW minus CLOCK_MONOTONIC. Each wake compares it with the previous wake's
-    // to see how fast NTP is moving it. Take the first reading now so the first comparison is a real one.
-    timespec raw_now{};
-    clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-    timespec ntp_now{};
-    clock_gettime(CLOCK_MONOTONIC, &ntp_now);
-    int64_t prev_delta_ns = static_cast<int64_t>(raw_now.tv_sec - ntp_now.tv_sec) * static_cast<int64_t>(ratio)
-                            + (raw_now.tv_nsec - ntp_now.tv_nsec);
-    int64_t prev_ntp_total_ns = static_cast<int64_t>(ntp_now.tv_sec) * static_cast<int64_t>(ratio) + ntp_now.tv_nsec;
+    /*
+     * Timing explained
+     * The system clock uses NTP: Network Time Protocol which nudges the system clock periodically to sync with network time globally.
+     * If we use the systime, one of those nudges may make a zero cross look earlier/later than it actually was. So we need to use the
+     * pi's internal clock which is based on a little quartz stone that vibrates at some rhythm. It's not perfect, it drifts ~1s a day but its
+     * not going to drift much between gpio events. The gpio event does in fact come with a timestamp so we don't have to track that ourselves,
+     * nor would we want to because our methodology here involves sleeping in poll() until the kernel has a GPIO event for us,
+     * which means that the time the thread takes to wake up would be cooked into our measurement. The issue with the timestamp that the gpio header
+     * reports is that it's the corrected NTP systime: __aligned_u64 timestamp_ns;
+     * via gpio.h:
+        struct gpio_v2_line_event {
+        __aligned_u64 timestamp_ns;
+        __u32 id;
+        __u32 offset;
+        __u32 seqno;
+        __u32 line_seqno;
+        __u32 padding[6];
+    };
+
+     * So we need some way to approximate how what the CLOCK_MONOTONIC_RAW  read at the time of the gpio event. Obviously dedicated hardware
+     * would be the best thing, but we don't have that. The solution I have come up with is to keep the CLOCK_MONOTONIC_RAW and
+     * CLOCK_MONOTONIC timestamps everytime the thread wakes up, figure out that difference, which gives us the accum drift from boot until now,
+     * and then we do that calc again on the next wake. Now that we have the accum drift at two points in time, we can solve for the
+     * incremental drift between the last wakeup and this one and use that as a factor in our calc so that we can get the timestamp
+     * closer to what the raw reading was.
+     */
+    // Carried from one wake to the next, to see how fast NTP is moving delta_ns (raw minus ntp).
+    long int prev_delta_ns = 0;  // 0 = no previous wake yet
+    long int prev_ntp_now_sec = 0;
+    long int prev_ntp_now_ns = 0;
 
 
-    while (no_io_errors && !stop_requested) {
+    while (io_error == 0 && !stop_requested) {
         // Start a new recording file: on the first pass, then every hour on the hour.
         timespec monotonic_now{};
         clock_gettime(CLOCK_MONOTONIC, &monotonic_now);
-        const uint64_t monotonic_ns = static_cast<uint64_t>(monotonic_now.tv_sec) * ratio + monotonic_now.tv_nsec;
-
-        if (monotonic_ns >= next_rotation_deadline_ns) {
-            timespec system_now{};
-            clock_gettime(CLOCK_REALTIME, &system_now);
-            const uint64_t system_ns = (static_cast<uint64_t>(system_now.tv_sec) * ratio) + system_now.tv_nsec;
-            timespec raw_now{};
-            clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-            const uint64_t raw_ns = (static_cast<uint64_t>(raw_now.tv_sec) * ratio) + raw_now.tv_nsec;
-
-            // <output directory>/<UTC time>.bin, e.g. recordings/20261216T230000Z.bin
-            tm utc_calendar_time{};
-            gmtime_r(&system_now.tv_sec, &utc_calendar_time);
-            char file_name[32];
-            strftime(file_name, sizeof(file_name), "%Y%m%dT%H%M%SZ.bin", &utc_calendar_time);
-            char file_path[PATH_MAX];
-            snprintf(file_path, sizeof(file_path), "%s/%s", output_directory, file_name);
-
-            FileHeader header{};
-            memcpy(header.file_type_signature, "PWRLOG1", 8);  // 7 characters + terminating NUL
-            header.header_size_bytes = sizeof(FileHeader);
-            header.sample_size_bytes = sizeof(Sample);
-            header.requested_sample_interval_ns = 0;  // 0 = one record per edge
-            header.file_opened_system_time_unix_ns = system_ns;
-            header.file_opened_sample_clock_ns = raw_ns;
-
-            // Mode "x" means an existing file is never overwritten.
-            FILE* new_file = fopen(file_path, "wbx");
-            // Flush the header at once so it is on disk even if we die early.
-            if (new_file && (fwrite(&header, sizeof(header), 1, new_file) != 1 || fflush(new_file) != 0)) {
-                fclose(new_file);
-                new_file = nullptr;
-            }
-
-            if (new_file) {
-                const bool is_first_file = current_file == nullptr;
-                if (!is_first_file && fclose(current_file) != 0) perror("closing finished recording");
-                current_file = new_file;
-                if (is_first_file) {
-                    // Record the level we started with.
-                    const Sample sample{raw_ns, current_level, {}};
-                    no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
-                    last_flush_sample_clock_ns = raw_ns;
-                }
-            } else {
-                perror(file_path);
-                if (!current_file) {
-                    no_io_errors = false;
-                    break;
-                }
-                // Keep logging to the old file rather than lose data.
-                fprintf(stderr, "rotation failed; continuing in the current file\n");
-            }
-
-            // Next hour boundary on the wall clock, expressed on the monotonic clock.
-            const uint64_t rotation_period_ns = rotation_period_seconds * ratio;
-            next_rotation_deadline_ns = monotonic_ns + (rotation_period_ns - system_ns % rotation_period_ns);
-        }
 
         // Sleep until the pin changes, or for one second.
-        const int ready = poll(&gpio_watch, 1, 1000);
+        const int ready = poll(&gpio_watch, 1, 1000); //returns 0 for no event (1s expired) and 1 for a new event
         if (ready < 0) {
             // Interrupted by a signal: go back
             if (errno == EINTR) continue;
+            io_error = errno;  // saved first: perror() may change errno
             perror("waiting for GPIO events");
-            no_io_errors = false;
             break;
         }
 
         // Read both clocks on every wake, whether or not there are events.
+        timespec raw_now;
         clock_gettime(CLOCK_MONOTONIC_RAW, &raw_now);
-        const int64_t raw_now_sec = raw_now.tv_sec;
-        const int64_t raw_now_ns = raw_now.tv_nsec;
+        long int raw_now_sec = raw_now.tv_sec;
+        long int raw_now_ns = raw_now.tv_nsec;
+        timespec ntp_now;
         clock_gettime(CLOCK_MONOTONIC, &ntp_now);
-        const int64_t ntp_now_sec = ntp_now.tv_sec;
-        const int64_t ntp_now_ns = ntp_now.tv_nsec;
+        long int ntp_now_sec = ntp_now.tv_sec;
+        long int ntp_now_ns = ntp_now.tv_nsec;
 
-        const int64_t delta_sec = raw_now_sec - ntp_now_sec;
-        const int64_t delta_ns = delta_sec * static_cast<int64_t>(ratio) + (raw_now_ns - ntp_now_ns);
-        const int64_t incremental_change = prev_delta_ns - delta_ns;
-        const int64_t ntp_total_ns = ntp_now_sec * static_cast<int64_t>(ratio) + ntp_now_ns;
-        // Change in delta per nanosecond since the previous wake.
-        const double delta_rate = -static_cast<double>(incremental_change) / (ntp_total_ns - prev_ntp_total_ns);
+        long int delta_sec = raw_now_sec - ntp_now_sec;
+        long int delta_ns = delta_sec * ratio + (raw_now_ns - ntp_now_ns); //returns a nominal drift value for the entirety of the computer's uptime
+        long int incremental_change = prev_delta_ns - delta_ns; //compares that large nominal value to the prev thread's wakeup to get an incremental drift value
+        if (prev_delta_ns == 0) {
+            incremental_change = 0;  // first wake: nothing to compare with
+        }
 
         uint64_t newest_record_ns = 0;
-        if (ready == 0) {
+        if (ready == 0 && last_event_number == 0) {
+            // No edge yet, so there is no level to record.
+        } else if (ready == 0) {
             // Quiet for a second: record that the level has not changed.
-            newest_record_ns = static_cast<uint64_t>(raw_now_sec) * ratio + raw_now_ns;
-            const Sample sample{newest_record_ns, current_level, {}};
-            no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
+            newest_record_ns = raw_now_sec * ratio + raw_now_ns;
+            //todo: write state to disk
         } else {
-            gpio_v2_line_event events[64];
-            const ssize_t bytes_read = read(gpio_line_file_descriptor, events, sizeof(events));
+            gpio_v2_line_event events[64];//an array of events to consume multiple if they exist in the kernel's que
+            const ssize_t bytes_read = read(gpio_line_file_descriptor, events, sizeof(events)); //consumes the que
             if (bytes_read < static_cast<ssize_t>(sizeof(events[0]))) {
-                if (bytes_read < 0 && errno == EINTR) continue;
+                if (bytes_read < 0 && errno == EINTR) {
+                    continue;
+                }
+                // A short read is a failure too, but it does not set errno.
+                io_error = bytes_read < 0 ? errno : EIO;
                 perror("reading GPIO events");
-                no_io_errors = false;
                 break;
             }
 
-            const size_t event_count = static_cast<size_t>(bytes_read) / sizeof(events[0]);
-            if (no_io_errors) {
+            const size_t event_count = bytes_read / sizeof(events[0]);
+            // Time since the previous wake: the period incremental_change built up over.
+            long int current_ntp_time_minus_prev_ntp_wake_time = (ntp_now_sec - prev_ntp_now_sec) * ratio + (ntp_now_ns - prev_ntp_now_ns);
+            if (io_error == 0) {
                 for (size_t i = 0; i < event_count; ++i) {
                     if (events[i].line_seqno > last_event_number + 1) {
                         fprintf(stderr, "lost %u GPIO events\n", events[i].line_seqno - last_event_number - 1);
                     }
-                    last_event_number = events[i].line_seqno;
+                    //events for GPIO line 17 are tracked by an incremented integer "line sequence number"
+                    last_event_number = events[i].line_seqno; //refers to the GPIO line 17 that we requested. Technically we could have requested multiple lines.
                     current_level = events[i].id == GPIO_V2_LINE_EVENT_RISING_EDGE; //0 or 1
-                    // The kernel stamps each edge on CLOCK_MONOTONIC. Add the delta as it was at that moment
-                    // to get the raw time. since_now is negative: the edge happened before the clocks were read.
-                    const int64_t event_ntp_ns = static_cast<int64_t>(events[i].timestamp_ns);
-                    const int64_t since_now = event_ntp_ns - ntp_total_ns;
-                    const int64_t event_delta_ns = delta_ns + static_cast<int64_t>(delta_rate * since_now);
-                    newest_record_ns = static_cast<uint64_t>(event_ntp_ns + event_delta_ns);
-                    const Sample sample{newest_record_ns, current_level, {}};
-                    no_io_errors = fwrite(&sample, sizeof(sample), 1, current_file) == 1;
+                    // The kernel stamps each edge on CLOCK_MONOTONIC (the ntp clock).
+                    // since_now_ns is negative: the edge happened before the clocks were read.
+                    long int timestamp_minus_current_ntp_time = events[i].timestamp_ns - (ntp_now_sec * ratio + ntp_now_ns);
+                    // The part of incremental_change that falls between the edge and now. Multiply before
+                    // dividing, because in integers incremental_change / ntp_elapsed_ns alone would be 0.
+                    long int correction_ns = incremental_change * timestamp_minus_current_ntp_time / current_ntp_time_minus_prev_ntp_wake_time;
+                    newest_record_ns = events[i].timestamp_ns + delta_ns - correction_ns;
                 }
             }
         }
 
         prev_delta_ns = delta_ns;
-        prev_ntp_total_ns = ntp_total_ns;
+        prev_ntp_now_sec = ntp_now_sec;
+        prev_ntp_now_ns = ntp_now_ns;
 
-        // Flush once a second. This hands the data to the kernel, which writes
-        // it to the card later, so a power cut can still lose about 30 seconds.
-        if (newest_record_ns >= last_flush_sample_clock_ns + ratio) {
-            no_io_errors = no_io_errors && fflush(current_file) == 0;
-            last_flush_sample_clock_ns = newest_record_ns;
-        }
     }
 
     // -----------------------------------------------------------------------
     // Shutdown
     // -----------------------------------------------------------------------
-    if (current_file && fclose(current_file) != 0) no_io_errors = false;
     close(gpio_line_file_descriptor);
-    if (!no_io_errors) fprintf(stderr, "logging stopped because of an error\n");
-    return no_io_errors ? 0 : 1;
+    if (io_error != 0) fprintf(stderr, "logging stopped because of an error\n");
+    return io_error;
 }
