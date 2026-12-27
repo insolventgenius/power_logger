@@ -20,11 +20,7 @@ import numpy as np
 import pwrlog
 
 SUMMARY_DIR = pwrlog.RECORDINGS_DIR / ".summary"
-VERSION = 1
-
-HEADER = np.dtype([("magic", "S8"), ("header_size", "<u4"), ("record_size", "<u4"),
-                   ("interval_ns", "<u8"), ("start_realtime_ns", "<u8"), ("start_monotonic_ns", "<u8")])
-SAMPLE = np.dtype([("t", "<u8"), ("v", "u1"), ("pad", "V7")])
+VERSION = 2
 
 # Frequency: one point per second, least-squares fit of zero-crossing times over a
 # 2 s window centred on it. Measured noise on this hardware is about 2 mHz.
@@ -55,33 +51,20 @@ def _runs(mask):
 
 
 def analyze(path):
-    head = np.fromfile(path, dtype=HEADER, count=1)
-    if len(head) != 1 or head["magic"][0] != b"PWRLOG1" or head["record_size"][0] != SAMPLE.itemsize:
+    rec = pwrlog.load(path)
+    if rec is None or len(rec) < 2000:
         return None
-    h = head[0]
     st = path.stat()
-    n = (st.st_size - HEADER.itemsize) // SAMPLE.itemsize
-    rec = np.fromfile(path, dtype=SAMPLE, count=n, offset=HEADER.itemsize)
-    if n < 2000:
-        return None
+    n = len(rec)
+    start_ns = pwrlog.start_unix_ns(rec)
 
-    rt0 = h["start_realtime_ns"] / 1e9
-    mono0 = h["start_monotonic_ns"] / 1e9
-    interval = h["interval_ns"] / 1e9
-    t = rec["t"].astype(np.float64) / 1e9 - mono0          # seconds since recording start
-    v = rec["v"]
+    # Measure on the raw clock (adj); the wall clock only says when the recording started.
+    rt0 = start_ns / 1e9
+    t = (rec["adj"] - rec["adj"][0]) / 1e9                 # seconds since recording start
+    v = pwrlog.pin_levels(rec)
 
-    # interval 0: one record per edge (plus one per second while the pin is quiet).
-    edge_mode = interval == 0
-
-    # Missed samples (logger stalls). Not meaningful for edge recordings.
-    dt = np.diff(t)
-    missed = 0 if edge_mode else int(np.sum(np.round(dt[dt > 1.5 * interval] / interval) - 1))
-
-    # Rising-edge (zero-crossing) times. Edge records carry the time itself; for
-    # sampled recordings take the midpoint between the 0 and the 1 sample.
-    r = np.flatnonzero((v[:-1] == 0) & (v[1:] == 1))
-    edges = t[r + 1] if edge_mode else (t[r] + t[r + 1]) / 2
+    # Rising-edge (zero-crossing) times.
+    edges = t[1:][(v[:-1] == 0) & (v[1:] == 1)]
 
     first_s = int(np.ceil(t[0] + rt0))
     last_s = int(np.floor(t[-1] + rt0))
@@ -109,17 +92,11 @@ def analyze(path):
         x -= x.mean()
         f[k] = (x @ x) / (x @ (y - y.mean()))
 
-    # Samples and edges per second, to tell "no signal" from "no data".
-    s_lo = np.searchsorted(t, rel - 0.5)
-    s_hi = np.searchsorted(t, rel + 0.5)
-    n_samples = s_hi - s_lo
+    # Records and edges per second, to tell "no signal" from "no data".
     n_edges = np.searchsorted(edges, rel + 0.5) - np.searchsorted(edges, rel - 0.5)
-    if edge_mode:
-        # A running logger writes at least once a second, signal or not.
-        n_samples = (np.searchsorted(t, rel + 1.5) > np.searchsorted(t, rel - 1.5)).astype(int)
-        expected = 1.0
-    else:
-        expected = 1.0 / interval
+    # A running logger records something at least once a second, signal or not.
+    n_samples = (np.searchsorted(t, rel + 1.5) > np.searchsorted(t, rel - 1.5)).astype(int)
+    expected = 1.0
 
     valid = f[~np.isnan(f)]
     nominal = 60.0
@@ -198,9 +175,9 @@ def analyze(path):
         "source_mtime": st.st_mtime,
         "start": round(rt0 + t[0], 3),
         "end": round(rt0 + t[-1], 3),
-        "interval_ns": int(h["interval_ns"]),
+        "start_realtime_ns": start_ns,
+        "duration_s": round(float(t[-1]), 3),
         "samples": int(n),
-        "missed_samples": missed,
         "cycles": int(len(edges)),
         "nominal": nominal,
         "stats": {
@@ -238,18 +215,36 @@ def get_summary(path, now=None):
     return s
 
 
-def cached_summaries():
-    """Summaries of every recording ever seen, including ones no longer on disk."""
+_overviews = {}  # summary file name -> (its mtime, summary without "f")
+
+
+def overviews():
+    """Summaries of every recording ever seen, including ones no longer on disk, without the
+    per-second data. Kept in memory: there are about 270 recordings a day."""
     out = {}
     if SUMMARY_DIR.is_dir():
-        for p in SUMMARY_DIR.glob("*.bin.json"):
+        for p in SUMMARY_DIR.glob("*.powerlog.json"):
             try:
-                s = json.loads(p.read_text())
+                mtime = p.stat().st_mtime_ns
+                if p.name not in _overviews or _overviews[p.name][0] != mtime:
+                    s = json.loads(p.read_text())
+                    s.pop("f", None)
+                    _overviews[p.name] = (mtime, s)
+                s = _overviews[p.name][1]
                 if s.get("version") == VERSION:
                     out[s["name"]] = s
             except (ValueError, OSError, KeyError):
                 pass
     return out
+
+
+def archived_summary(name):
+    """Full summary of a recording that may no longer be on disk, or None."""
+    try:
+        s = json.loads((SUMMARY_DIR / f"{name}.json").read_text())
+    except (ValueError, OSError):
+        return None
+    return s if s.get("version") == VERSION else None
 
 
 def summarize_finished():

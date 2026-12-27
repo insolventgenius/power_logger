@@ -1,15 +1,15 @@
 """Flask API for downloading power_logger recordings.
 
-Recordings are the binary files written by ./logger (format in log_format.h).
+Recordings are the binary files written by ./logger (format in log_format.h, read by pwrlog.py).
 Run:  python3 app.py            (listens on 0.0.0.0:5000)
 Config (environment variables):
-    RECORDINGS_DIR  folder holding .bin files (default: ./recordings)
+    RECORDINGS_DIR  folder holding .powerlog files (default: ./recordings)
     PORT            port to listen on (default: 5000)
 """
 
 import os
 import shutil
-import struct
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,17 +19,6 @@ from flask import Flask, abort, jsonify, request, send_from_directory
 import history
 import pwrlog
 from pwrlog import BASE_DIR, NAME_RE, RECORDINGS_DIR
-
-# Must match log_format.h:
-#   FileHeader: char magic[8]; u32 header_size; u32 record_size;
-#               u64 interval_ns; u64 start_realtime_ns; u64 start_monotonic_ns  (40 bytes)
-#   Sample:     u64 monotonic_ns; u8 level; u8 reserved[7]                    (16 bytes)
-HEADER_FMT = "<8sIIQQQ"
-SAMPLE_FMT = "<QB7x"
-HEADER_SIZE = struct.calcsize(HEADER_FMT)
-SAMPLE_SIZE = struct.calcsize(SAMPLE_FMT)
-MAGIC = b"PWRLOG1\0"
-
 
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
@@ -48,8 +37,9 @@ def _resolve_recording(name: str) -> Path:
     return path
 
 
-def _describe(path: Path) -> dict:
-    """Read the file header and report what the recording contains."""
+def _describe(path: Path, known: dict) -> dict:
+    """What the recording contains. `known` is history.overviews(), so that finished
+    recordings don't have to be decompressed again."""
     stat = path.stat()
     size = stat.st_size
     fetched = pwrlog.fetched_at(path)
@@ -63,34 +53,16 @@ def _describe(path: Path) -> dict:
         "fetched_utc": _iso(fetched) if fetched else None,
         "valid": False,
     }
-    with path.open("rb") as f:
-        raw = f.read(HEADER_SIZE)
-    if len(raw) != HEADER_SIZE:
-        return info
-    magic, header_size, record_size, interval_ns, start_rt, start_mono = struct.unpack(
-        HEADER_FMT, raw
-    )
-    if magic != MAGIC or header_size != HEADER_SIZE or record_size != SAMPLE_SIZE:
-        return info
-
-    # A recording may be cut short by a power loss; count only whole records.
-    records = (size - HEADER_SIZE) // SAMPLE_SIZE
-    info.update(
-        {
-            "valid": True,
-            "interval_ns": interval_ns,
-            "start_realtime_ns": start_rt,
-            "start_monotonic_ns": start_mono,
-            "record_count": records,
-            "duration_s": (records * interval_ns) / 1e9,
-        }
-    )
-    # interval 0: records are edges, so take the duration from the last timestamp.
-    if interval_ns == 0 and records:
-        with path.open("rb") as f:
-            f.seek(HEADER_SIZE + (records - 1) * SAMPLE_SIZE)
-            (last_ns,) = struct.unpack_from("<Q", f.read(SAMPLE_SIZE))
-        info["duration_s"] = max(0, last_ns - start_mono) / 1e9
+    s = known.get(path.name) or history.get_summary(path)
+    if s is not None:
+        info.update(
+            {
+                "valid": True,
+                "start_realtime_ns": s["start_realtime_ns"],
+                "record_count": s["samples"],
+                "duration_s": s["duration_s"],
+            }
+        )
     return info
 
 
@@ -113,10 +85,10 @@ def history_page():
 def history_overview():
     """Every recording ever summarized: minute aggregates and events, no per-second data."""
     now = time.time()
-    summaries = history.cached_summaries()
+    summaries = history.overviews()
     on_pi = {}
     for p in pwrlog.list_recordings():
-        s = history.get_summary(p, now)
+        s = summaries.get(p.name) or history.get_summary(p, now)
         if s is not None:
             summaries[p.name] = s
             on_pi[p.name] = pwrlog.is_active(p, now)
@@ -141,7 +113,7 @@ def history_detail(name: str):
         s = history.get_summary(path)
         on_pi = True
     else:
-        s = history.cached_summaries().get(name)
+        s = history.archived_summary(name)
         on_pi = False
     if s is None:
         abort(404, description="no history for this recording")
@@ -156,13 +128,15 @@ def health():
     files = [p for p in RECORDINGS_DIR.iterdir() if p.is_file() and NAME_RE.fullmatch(p.name)]
     newest = max(files, key=lambda p: p.stat().st_mtime, default=None)
     disk = shutil.disk_usage(RECORDINGS_DIR)
+    logger = subprocess.run(["systemctl", "is-active", "--quiet", "power-logger.service"], check=False)
     return jsonify(
         status="ok",
+        logger_active=logger.returncode == 0,
         recordings_dir=str(RECORDINGS_DIR),
         recording_count=len(files),
         recordings_bytes=sum(p.stat().st_size for p in files),
         newest_recording=newest.name if newest else None,
-        # Seconds since the logger last wrote; measured on the Pi, so viewer clocks don't matter.
+        # Seconds since the logger last wrote (it writes about every 5 min 20 s); measured on the Pi, so viewer clocks don't matter.
         newest_write_age_s=round(time.time() - newest.stat().st_mtime, 3) if newest else None,
         disk_free_bytes=disk.free,
         disk_total_bytes=disk.total,
@@ -171,18 +145,20 @@ def health():
 
 @app.get("/api/recordings")
 def list_recordings():
+    limit = request.args.get("limit", type=int)  # newest N only; default: all
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     files = sorted(
         (p for p in RECORDINGS_DIR.iterdir() if p.is_file() and NAME_RE.fullmatch(p.name)),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    return jsonify(recordings=[_describe(p) for p in files])
+    known = history.overviews()
+    return jsonify(recordings=[_describe(p, known) for p in files[:limit]])
 
 
 @app.get("/api/recordings/<name>/info")
 def recording_info(name: str):
-    return jsonify(_describe(_resolve_recording(name)))
+    return jsonify(_describe(_resolve_recording(name), history.overviews()))
 
 
 @app.get("/api/recordings/<name>")

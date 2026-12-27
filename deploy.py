@@ -3,7 +3,7 @@
 
     sudo python3 deploy.py                 build, install, restart, verify
     sudo python3 deploy.py --skip-logger   same, but leave the running logger alone
-                                           (restarting it starts a new recording file)
+                                           (restarting it loses the edges not yet saved, up to 5 min 20 s)
 
 Steps:
   1. Build the logger and clock_test with CMake and compile-check the Python files, as the
@@ -11,7 +11,7 @@ Steps:
   2. Install the systemd units (logger, web app, live feed) and enable them at boot.
   3. Install the cron job (history summaries + cleanup every 15 min).
   4. Restart the services.
-  5. Verify: services active, logger at realtime priority and writing, web API
+  5. Verify: services active, logger at realtime priority, web API
      answering, live feed accepting WebSocket connections.
 """
 
@@ -34,6 +34,7 @@ UNITS = ["power-logger.service", "power-stream.service", "power-web.service"]
 SYSTEMD_DIR = Path("/etc/systemd/system")
 PY_FILES = ["app.py", "streamer.py", "history.py", "cleanup.py", "pwrlog.py"]
 WEB_PORT, WS_PORT = 5000, 8765
+MAX_WRITE_AGE_S = 400  # the logger saves a file about every 320 s
 CRON_LINE = (f"*/15 * * * * cd {PROJECT} && (/usr/bin/python3 history.py; /usr/bin/python3 cleanup.py)"
              f" >> {PROJECT}/logs/cleanup.log 2>&1")
 
@@ -91,6 +92,14 @@ def build(user):
     build_dir = PROJECT / "build"
     if not shutil.which("cmake"):
         die("cmake is not installed: sudo apt install -y cmake")
+    if not Path("/usr/include/zlib.h").exists():
+        die("zlib's header is not installed: sudo apt install -y zlib1g-dev")
+    # The units name a fixed folder and user; anything else would only fail after installing them.
+    for unit in UNITS:
+        lines = (PROJECT / "systemd" / unit).read_text().splitlines()
+        for want in (f"WorkingDirectory={PROJECT}", f"User={user.pw_name}"):
+            if want not in lines:
+                die(f"systemd/{unit} does not say {want}: clone to the folder and user it names, or edit it")
     if not (build_dir / "CMakeCache.txt").exists():
         run(["cmake", "-S", str(PROJECT), "-B", str(build_dir)], as_user=user, capture=True)
     run(["cmake", "--build", str(build_dir)], as_user=user, capture=True)
@@ -208,8 +217,7 @@ def verify(skip_logger):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{WEB_PORT}/api/health", timeout=2) as r:
                 health = json.load(r)
-            if health.get("newest_write_age_s") is not None and health["newest_write_age_s"] < 5:
-                break
+            break
         except OSError:
             pass
         time.sleep(0.5)
@@ -219,11 +227,11 @@ def verify(skip_logger):
     else:
         ok(f"web app answering on port {WEB_PORT}")
         age = health.get("newest_write_age_s")
-        if age is not None and age < 5:
+        if age is not None and age < MAX_WRITE_AGE_S:
             ok(f"logger writing {health['newest_recording']} (last write {age:.1f} s ago)")
         else:
-            fail(f"logger is not writing (newest file last written {age} s ago)")
-            problems += 1
+            # Not a failure: a logger that was just started has nothing to save yet.
+            warn("no recent recording yet; the first one is saved about 5 min 20 s after the logger starts")
         for page in ("/", "/live", "/history", "/api/history"):
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{WEB_PORT}{page}", timeout=10) as r:
@@ -249,7 +257,7 @@ def verify(skip_logger):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--skip-logger", action="store_true", help="don't restart the logger (avoids starting a new recording file)")
+    ap.add_argument("--skip-logger", action="store_true", help="don't restart the logger (restarting it loses the edges not yet saved)")
     args = ap.parse_args()
 
     if os.geteuid() != 0:

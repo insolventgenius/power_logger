@@ -13,32 +13,31 @@ Liveness and storage check.
 ```json
 {
   "status": "ok",
+  "logger_active": true,
   "recordings_dir": "/home/steve/Documents/power_logger/recordings",
   "recording_count": 3,
   "recordings_bytes": 16276104,
-  "newest_recording": "20261216T230000Z.bin",
-  "newest_write_age_s": 0.053,
+  "newest_recording": "12-27-2026_19-07.powerlog",
+  "newest_write_age_s": 112.053,
   "disk_free_bytes": 110534709248,
   "disk_total_bytes": 125263417344
 }
 ```
-`newest_write_age_s` is measured on the Pi. Under about 5 means the logger is running.
+`logger_active` is whether systemd's `power-logger.service` is running. `newest_write_age_s` is measured on the Pi; the logger saves a file about every 320 s.
 
 ### `GET /api/recordings`
-Lists recordings, newest first.
+Lists recordings, newest first. `?limit=N` returns only the newest N.
 ```json
 {
   "recordings": [
     {
-      "name": "run1.bin",
-      "size_bytes": 79688,
+      "name": "12-27-2026_19-07.powerlog",
+      "size_bytes": 381281,
       "modified_utc": "2026-12-16T22:33:52.733103Z",
       "valid": true,
-      "interval_ns": 1000000,
       "start_realtime_ns": 1797460343937594484,
-      "start_monotonic_ns": 1015580919460,
-      "record_count": 4978,
-      "duration_s": 4.978
+      "record_count": 38400,
+      "duration_s": 319.992
     }
   ]
 }
@@ -50,7 +49,7 @@ Every entry also has:
 A file that is not a recognised recording has `"valid": false` and only `name`, `size_bytes`, `modified_utc`, `active` and `fetched_utc`.
 
 ## Rotation and deletion (important for scrapers)
-- The logger starts a new file every hour, on the hour (UTC), named by its start time, e.g. `20261216T230000Z.bin`. A file stops being `active` about 2 minutes after it is finished.
+- The logger saves a whole file each time its buffer fills up, about every 5 min 20 s, named by the time it was saved (UTC, `MM-DD-YYYY_HH-MM`), e.g. `12-27-2026_19-07.powerlog`. A file stops being `active` 5 seconds after it is saved.
 - A **full** download (`GET /api/recordings/{name}` with no `Range` header) of a finished file marks it as fetched. Downloads of active files and `Range` requests do not count.
 - `cleanup.py` runs every 15 minutes and deletes finished files older than 14 days, fetched or not. If free disk space drops below 5 GB, the oldest finished files are deleted sooner.
 - So a scraper that polls at least every few days and downloads every finished file it hasn't fetched yet will never miss data.
@@ -71,7 +70,7 @@ Event types: `drop` / `rise` (frequency moved at least 30 mHz within 10 s, which
 One recording's summary plus `f`: frequency once per second (Hz, or `null` for no reading), where element `i` is at Unix time `t0 + i`. Each value is a least-squares fit of zero-crossing times over a 2 s window (about 2 mHz noise).
 
 ## Naming rules for `{name}`
-- Must match `^[A-Za-z0-9_.-]{1,128}\.bin$`.
+- Must match `^[A-Za-z0-9_.-]{1,128}\.powerlog$`.
 - No slashes. Anything else returns **400**.
 
 ## Errors
@@ -83,50 +82,38 @@ Every error is JSON:
 - `404`: recording not found (or an unknown route)
 
 ## Binary format (for parsing downloads)
-All values are little-endian. Matches `log_format.h`.
-
-Header, 40 bytes, at offset 0 (`struct` format `<8sIIQQQ`):
-
-| Offset | Size | Field |
-|---|---|---|
-| 0 | 8 | file_type_signature, always `PWRLOG1\0` |
-| 8 | 4 | header_size_bytes (always 40) |
-| 12 | 4 | sample_size_bytes (always 16) |
-| 16 | 8 | requested_sample_interval_ns; `0` means one record per edge (see below) |
-| 24 | 8 | file_opened_system_time_unix_ns (Unix time, ns) |
-| 32 | 8 | file_opened_sample_clock_ns |
-
-Then zero or more records, 16 bytes each (`struct` format `<QB7x`):
+A recording is gzip-compressed. Uncompressed it is one `struct PowerLogFile` from `log_format.h`,
+little-endian, 921616 bytes:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 8 | pin_read_sample_clock_ns (when the pin was read) |
-| 8 | 1 | gpio_pin_level (0 or 1) |
-| 9 | 7 | padding |
+| 0 | 8 | file_creation_timestamp: when the file was saved (Unix time, seconds) |
+| 8 | 38400 x 24 | records |
+| 921608 | 4 | index: how many records are filled in |
+| 921612 | 4 | padding |
 
-When `requested_sample_interval_ns` is `0`, each record is a level change and
-`gpio_pin_level` is the level after it. A record repeating the previous level is
-written when the pin has been quiet for one second. Records are not evenly
-spaced, so take the duration from the timestamps.
+Each record is 24 bytes (`struct` format `<qi4xq`):
 
-Sample count = `(file_size - 40) / 16`, rounded down. A truncated last record is ignored.
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | record_timestamp_ntp: Unix time, ns. For axis labels |
+| 8 | 4 | event_type: 0 = nothing for one second, 1 = rising edge, 2 = falling edge |
+| 12 | 4 | padding |
+| 16 | 8 | record_timestamp_adj: raw clock, ns since boot. For measuring |
 
 Python example:
 ```python
-import struct
-HDR = struct.Struct("<8sIIQQQ")
-REC = struct.Struct("<QB7x")
-data = open("run1.bin", "rb").read()
-magic, hsz, rsz, interval_ns, start_rt, start_mono = HDR.unpack_from(data, 0)
-samples = [REC.unpack_from(data, HDR.size + i * REC.size)
-           for i in range((len(data) - HDR.size) // REC.size)]
+import gzip, struct
+data = gzip.open("12-27-2026_19-07.powerlog").read()
+(index,) = struct.unpack_from("<i", data, len(data) - 8)
+records = list(struct.iter_unpack("<qi4xq", data[8:8 + index * 24]))  # (ntp, event_type, adj)
 ```
 
 ## Example client calls
 ```bash
 curl http://<pi-address>:5000/api/health
 curl http://<pi-address>:5000/api/recordings
-curl -OJ http://<pi-address>:5000/api/recordings/run1.bin
+curl -OJ http://<pi-address>:5000/api/recordings/12-27-2026_19-07.powerlog
 ```
 
 ## Running the server
@@ -136,7 +123,7 @@ python3 -m pip install -r requirements.txt   # or: sudo apt install python3-flas
 python3 app.py
 ```
 Set `RECORDINGS_DIR` to change the folder served (default `./recordings`) and `PORT` to change the port (default `5000`).
-The logger service writes to `recordings/` with `./build/logger recordings 1000 3600` (1 ms samples, a new file every hour).
+The logger service writes to `recordings/` with `./build/logger recordings`.
 
 ## Notes
 - There is no authentication. Anyone on the network who can reach port 5000 can download recordings. Keep it on a trusted LAN or add auth before exposing it further.
